@@ -2025,20 +2025,20 @@ async function clearSessionDerived(
   written: WrittenSessions,
 ): Promise<number> {
   const db = env.DB;
-  const indexDb = await assertShardLayoutFor(env, sessionId);
+  const { db: indexDb, subrequests: verifySubrequests } = await assertShardLayoutFor(env, sessionId);
   const generation = crypto.randomUUID();
   written.set(sessionId, generation);
   const sourceGuard = 'canonical_file_id = ?2 AND EXISTS (SELECT 1 FROM files WHERE id = ?2 AND content_hash = ?3)';
   const started = await db.batch([
     db.prepare(`UPDATE sessions SET index_state = '${removeSession ? 'parsing' : 'error'}'
-      ${removeSession ? '' : ', title = NULL, first_interaction_title = NULL'} WHERE session_id = ?1 AND ${sourceGuard}`)
+      ${removeSession ? '' : ', title = NULL, first_interaction_title = NULL, block_count = 0'} WHERE session_id = ?1 AND ${sourceGuard}`)
       .bind(sessionId, file.id, contentHash),
     db.prepare(`INSERT INTO session_rollup_state (session_id, generation, eligible)
       SELECT ?1, ?4, 0 WHERE EXISTS (SELECT 1 FROM sessions WHERE session_id = ?1 AND ${sourceGuard})`)
       .bind(sessionId, file.id, contentHash, generation),
     db.prepare('SELECT version FROM session_catalog_versions WHERE session_id = ?1').bind(sessionId),
   ]);
-  if ((started[1]?.meta.changes ?? 0) === 0) return 1;
+  if ((started[1]?.meta.changes ?? 0) === 0) return 1 + verifySubrequests;
   const captured = started[2]?.results[0] as { version: number } | undefined;
   if (!captured || !Number.isSafeInteger(captured.version)) throw new Error(`missing_index_write_version:${sessionId}`);
   const version = captured.version;
@@ -2075,7 +2075,7 @@ async function clearSessionDerived(
     );
   }
   await db.batch(committed);
-  return 5;
+  return 5 + verifySubrequests;
 }
 
 /** Replace a session's index rows atomically-enough: FTS delete → blocks delete → reinsert → FTS
@@ -2100,7 +2100,7 @@ async function writeSession(
   retention: 'prefix' | 'off' = 'prefix',
 ): Promise<number> {
   const db = env.DB;
-  const indexDb = await assertShardLayoutFor(env, s.id);
+  const { db: indexDb, subrequests: verifySubrequests } = await assertShardLayoutFor(env, s.id);
   // Main invalidation precedes every shard mutation. The generation guards usage/publication;
   // the captured main catalog version fences even an older in-flight shard writer.
   const rollupGeneration = crypto.randomUUID();
@@ -2326,7 +2326,7 @@ async function writeSession(
   // the work that actually ran, and a large session throwing on its first chunk would otherwise report
   // dozens of batches it never reached. The prefix probe (when it ran) and the clear batch are the ones
   // already spent by the time we get here.
-  let batchesRun = 3 + probes + (usageClear.length > 0 ? 1 : 0) + (newBlocks.length > 0 ? 1 : 0);
+  let batchesRun = 3 + verifySubrequests + probes + (usageClear.length > 0 ? 1 : 0) + (newBlocks.length > 0 ? 1 : 0);
   const emitWriteCost = (outcome: 'ok' | 'failed') =>
     console.log(
       JSON.stringify({

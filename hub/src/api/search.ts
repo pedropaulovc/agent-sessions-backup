@@ -17,7 +17,7 @@ import {
   type MultiValueFilterDefinition,
 } from '../session-filters';
 import { sessionDisplayTitle } from '../session-title';
-import { subtreeCostCte } from '../session-cost';
+import { childCostSumsCte, effectiveSubtreeUsdSql, subtreeCostCte } from '../session-cost';
 
 export const DEFAULT_RESULT_PAGE_SIZE = 100;
 const SHARD_HIT_PAGE_SIZE = 256;
@@ -74,26 +74,14 @@ function compareFacets(
   return b.n - a.n || compareText(a.v, b.v);
 }
 
-/** The rolled-up cost the `cost` sort orders by, joined in only for that sort.
- *
- * The other sorts order by an expression over the session row this query already joins. Cost
- * cannot: the figure the list shows includes a session's subagent DESCENDANTS, which lives in the
- * recursive CTE in src/session-cost.ts rather than in a column. Its roots are every session the
- * caller's filter matches — the same clause and the same bound parameters as the outer WHERE,
- * reused rather than re-bound — so an unfiltered search rolls up `sessions` and nothing else. It
- * never reads `usage`, which is the point of storing the per-session subtotal on the row.
- *
- * Rooted at `sessions`, NOT at the sessions the FTS query hits, even though the hit set is the
- * smaller root set for a selective term. Deriving the roots from `blocks_fts` would have to
- * DISTINCT the term's whole postings list — unbounded by the page's LIMIT, because the ordering
- * depends on every hit session's cost — and `blocks` is the largest table in the schema. On the
- * sanitized local corpus (15 sessions, 6,351 blocks) the term `result` matches 4,450 blocks in 10
- * sessions: ~8,900 rows read to name 10 roots, against 15 to name every root there is. The
- * sessions-rooted form has a ceiling that does not move with the query; the hit-rooted one is a
- * scan whose size the caller chooses.
- */
-function costRollupCte(where: string): string {
-  return `WITH RECURSIVE ${subtreeCostCte(`SELECT s.session_id FROM sessions s WHERE 1 = 1 ${where}`)} `;
+/** The rolled-up cost the `cost` sort and cost-band filter join against, using the covering
+ * `sessions_parent_cost` index on index shards instead of seeding all catalog rows into a recursive CTE. */
+function costRollupCte(): string {
+  return `WITH RECURSIVE ${childCostSumsCte()},
+    session_subtree_cost AS (
+      SELECT s.session_id, ${effectiveSubtreeUsdSql('s', '_ccs')} AS usd
+        FROM sessions s LEFT JOIN child_cost_sums _ccs ON _ccs.session_id = s.session_id
+    ) `;
 }
 
 function costRollupJoin(): string {
@@ -138,7 +126,7 @@ export function searchHitsSql(
                           bm25(session_titles_fts) AS rank
                      FROM session_titles_fts JOIN sessions s ON s.rowid = session_titles_fts.rowid
                     WHERE session_titles_fts MATCH ?1` : ''}`;
-  return `${cost ? costRollupCte(where) : ''}SELECT b.id, b.session_id, b.turn_index, b.block_index, b.role, b.btype, b.tool_name, b.ts,
+  return `${cost ? costRollupCte() : ''}SELECT b.id, b.session_id, b.turn_index, b.block_index, b.role, b.btype, b.tool_name, b.ts,
                  b.match_kind, b.snip, b.rank,
                  s.harness, s.machine_id, s.os, s.cwd, s.repo_url, s.primary_model, ${subagentSessionSql('s')} AS subagent,
                  s.first_interaction_title, s.title AS stored_title, s.started_at, s.index_state,
@@ -251,21 +239,14 @@ export async function runSearch(url: URL, env: Env, opts: { facets?: boolean } =
 
   // Build shard facet statements so hits + facets execute in ONE D1 batch per shard (1 cross-region
   // RTT across all 16 shards instead of 2 sequential 4-wave fan-outs). Unselected column/date/time
-  // facets share identical filters and run as ONE grouped FTS query per shard instead of 8 separate
-  // FTS evaluations; cost rollups are rooted ONLY at the matched sessions (~15 rows) instead of all
-  // 66k sessions in the catalog replica (which read 5.87M rows across 16 shards per search).
-  const SHARED_FACET_KEYS = new Set([
-    'harness',
-    'machine_id',
-    'os',
-    'primary_model',
-    'project_name',
-    'session_date',
-    'session_time',
-    'repo_url',
-  ]);
+  // facets share identical filters: materialize their matched sessions once per shard and UNION ALL
+  // per-facet single-column GROUP BY branches so FTS runs once while response rows stay O(sum of
+  // single-column cardinalities). Cost rollups are rooted ONLY at matched sessions (~15 rows)
+  // instead of all 66k sessions in the catalog replica (which read 5.87M rows across 16 shards).
+  const isSharedFacet = (d: MultiValueFilterDefinition): boolean =>
+    d.kind === 'column' || d.kind === 'session-date' || d.kind === 'session-time';
   const sharedFacets = wantFacets
-    ? FACET_DEFINITIONS.filter((d) => SHARED_FACET_KEYS.has(d.key) && selectedValues(p, d).length === 0)
+    ? FACET_DEFINITIONS.filter((d) => isSharedFacet(d) && selectedValues(p, d).length === 0)
     : [];
   const sharedKeySet = new Set(sharedFacets.map((d) => d.key));
   const separateFacets = wantFacets
@@ -282,7 +263,7 @@ export async function runSearch(url: URL, env: Env, opts: { facets?: boolean } =
 
   const matchedCostPrefix = (shard: number, filtered: string): string =>
     `WITH RECURSIVE matched(session_id) AS MATERIALIZED (${matchedSessionsSql(shard)}),
-          ${subtreeCostCte(`SELECT m.session_id FROM matched m JOIN sessions s ON s.session_id = m.session_id WHERE 1 = 1${filtered}`)} `;
+          ${subtreeCostCte(`SELECT m.session_id FROM matched m JOIN sessions s ON s.session_id = m.session_id WHERE 1 = 1${filtered}`)}`;
 
   const buildShardFacetStatements = (db: D1Database, match: string, shard: number): D1PreparedStatement[] => {
     const statements: D1PreparedStatement[] = [];
@@ -291,18 +272,34 @@ export async function runSearch(url: URL, env: Env, opts: { facets?: boolean } =
       const baseBanded = sessionFilter.costClause ? ` AND ${sessionFilter.costClause}` : '';
       const rollup = sessionFilter.costClause !== '';
       const cols = sharedFacets.map((d, i) => `${facetExpressionSql(d, 's')} AS f${i}`).join(', ');
-      const groupBy = sharedFacets.map((_, i) => String(i + 1)).join(', ');
+      // `matched` deduplicates session_id via UNION/EXCEPT and joins 1:1 to `sessions` (and
+      // `session_subtree_cost`), so each row in `matched_sessions` is one distinct session.
+      // Unpivot with `json_each` instead of N-way `UNION ALL` (which hits D1's compound SELECT
+      // term cap of 5) so FTS runs once per shard while output stays O(sum of column cardinalities).
+      const facetIndexes = JSON.stringify(sharedFacets.map((_, i) => i));
+      const valueCase = sharedFacets.map((_, i) => `WHEN ${i} THEN f${i}`).join(' ');
+      const unpivotSelect = `SELECT CAST(j.value AS INTEGER) AS k,
+              (CASE CAST(j.value AS INTEGER) ${valueCase} END) AS v,
+              COUNT(*) AS n
+         FROM matched_sessions
+         JOIN json_each('${facetIndexes}') j
+        GROUP BY 1, 2
+       HAVING v IS NOT NULL`;
       const sql = rollup
-        ? `${matchedCostPrefix(shard, baseFiltered)}
-           SELECT ${cols}, COUNT(DISTINCT s.session_id) AS n
-             FROM matched JOIN sessions s ON s.session_id = matched.session_id
-             ${costRollupJoin()}
-            WHERE 1 = 1${baseFiltered}${baseBanded}
-            GROUP BY ${groupBy}`
-        : `SELECT ${cols}, COUNT(DISTINCT s.session_id) AS n
-             FROM (${matchedSessionsSql(shard)}) matched JOIN sessions s ON s.session_id = matched.session_id
-            WHERE 1 = 1${baseFiltered}
-            GROUP BY ${groupBy}`;
+        ? `${matchedCostPrefix(shard, baseFiltered)},
+           matched_sessions AS MATERIALIZED (
+             SELECT ${cols}
+               FROM matched JOIN sessions s ON s.session_id = matched.session_id
+               ${costRollupJoin()}
+              WHERE 1 = 1${baseFiltered}${baseBanded}
+           )
+           ${unpivotSelect}`
+        : `WITH matched_sessions AS MATERIALIZED (
+             SELECT ${cols}
+               FROM (${matchedSessionsSql(shard)}) matched JOIN sessions s ON s.session_id = matched.session_id
+              WHERE 1 = 1${baseFiltered}
+           )
+           ${unpivotSelect}`;
       statements.push(db.prepare(sql).bind(match, ...sessionFilter.binds));
     }
     for (const definition of separateFacets) {
@@ -344,13 +341,13 @@ export async function runSearch(url: URL, env: Env, opts: { facets?: boolean } =
     match: string,
     shard: number,
   ): Promise<{ rows: SearchRow[]; facetResults: D1Result<Record<string, unknown>>[] } | null> => {
-    const hitsStmt = db.prepare(
-      searchHitsSql(where, costWhere, sort, shardPageSize, 0, shard === 0),
-    ).bind(match, ...binds);
     if (!wantFacets) {
       const rows = await readPage(db, match, 0, shard === 0);
       return rows === null ? null : { rows, facetResults: [] };
     }
+    const hitsStmt = db.prepare(
+      searchHitsSql(where, costWhere, sort, shardPageSize, 0, shard === 0),
+    ).bind(match, ...binds);
     try {
       const batchResults = await db.batch([hitsStmt, ...buildShardFacetStatements(db, match, shard)]);
       return {
@@ -479,15 +476,12 @@ export async function runSearch(url: URL, env: Env, opts: { facets?: boolean } =
     const separateOffset = sharedFacets.length > 0 ? 1 : 0;
     for (const shardResult of outcome.shardFacets) {
       if (sharedFacets.length > 0) {
-        const sharedRows = shardResult[0]?.results ?? [];
+        const sharedRows = (shardResult[0]?.results ?? []) as Array<{ k: number; v: string; n: number }>;
         for (const row of sharedRows) {
-          const n = Number(row.n);
-          for (let i = 0; i < sharedFacets.length; i++) {
-            const val = row[`f${i}`];
-            if (typeof val !== 'string') continue;
-            const counts = facetCountsByKey.get(sharedFacets[i]!.key)!;
-            counts.set(val, (counts.get(val) ?? 0) + n);
-          }
+          const definition = sharedFacets[Number(row.k)];
+          if (!definition || typeof row.v !== 'string') continue;
+          const counts = facetCountsByKey.get(definition.key)!;
+          counts.set(row.v, (counts.get(row.v) ?? 0) + Number(row.n));
         }
       }
       for (let index = 0; index < separateFacets.length; index++) {

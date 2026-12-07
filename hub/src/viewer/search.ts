@@ -4,7 +4,7 @@ import {
   buildSessionFilterSql,
   canonicalSessionFilterEntries,
   canonicalizeMultiValueFilters,
-  COST_BUCKETS,
+  costBucketSql,
   FACET_DEFINITIONS,
   facetExpressionSql,
   facetLabelValue,
@@ -14,7 +14,6 @@ import {
   mergeFacetCounts,
   selectedFacetValues,
   selectedValues,
-  SESSION_TIME_BUCKETS,
   sessionDurationSql,
   subagentSessionSql,
   SUBTREE_COST_ALIAS,
@@ -337,156 +336,69 @@ function decodeRecentCursor(value: string | null): RecentCursor | null {
 
 const PRIMARY_SESSIONS_WHERE = 'sessions.parent_session_id IS NULL AND sessions.is_sidechain = 0';
 
-/** Facet keys computed in one covering-index GROUP BY scan on the unfiltered home page. */
-const SINGLE_SCAN_FACET_KEYS = new Set([
-  'harness',
-  'machine_id',
-  'os',
-  'primary_model',
-  'project_name',
-  'session_date',
-  'session_time',
-  'repo_url',
-]);
-
-interface CombinedFacetRow {
-  harness: string | null;
-  machine_id: string | null;
-  os: string | null;
-  primary_model: string | null;
-  project_name: string | null;
-  session_date: string | null;
-  session_time: string | null;
-  repo_url: string | null;
-  n: number;
-}
-
-/** SQLite BINARY text order (UTF-8 / code-point order). */
-function compareCodePoints(a: string, b: string): number {
-  for (let i = 0, j = 0; i < a.length && j < b.length;) {
-    const ac = a.codePointAt(i)!;
-    const bc = b.codePointAt(j)!;
-    if (ac !== bc) return ac - bc;
-    i += ac > 0xffff ? 2 : 1;
-    j += bc > 0xffff ? 2 : 1;
-  }
-  return a.length - b.length;
-}
-
-function sortFacetEntries(
-  counts: Map<string, number>,
-  definition: MultiValueFilterDefinition,
-): Array<{ v: string; n: number }> {
-  const rows = [...counts].map(([v, n]) => ({ v, n }));
-  if (definition.facetOrder === 'value-desc') {
-    rows.sort((a, b) => compareCodePoints(b.v, a.v));
-  } else if (definition.facetOrder === 'bucket') {
-    const buckets = definition.kind === 'cost' ? COST_BUCKETS : SESSION_TIME_BUCKETS;
-    rows.sort(
-      (a, b) =>
-        buckets.findIndex((bucket) => bucket.value === a.v) -
-        buckets.findIndex((bucket) => bucket.value === b.v),
-    );
-  } else {
-    rows.sort((a, b) => b.n - a.n || compareCodePoints(a.v, b.v));
-  }
-  return rows.slice(0, definition.valueLimit ?? 20);
-}
-
-/** True when the request carries no explicit session filters (so only the implicit default
- * `subagent=no` applies). Unlocks the `sessions_primary_recent` and `sessions_facet_cover` fast paths. */
+/** True when the effective filter is solely the default primary-session predicate (`/` or
+ * `/?subagent=no`). Unlocks the `sessions_primary_recent` and `sessions_facet_cover` fast paths. */
 function isDefaultPrimaryFilter(p: URLSearchParams): boolean {
-  return !hasSessionFilters(p);
+  const entries = canonicalSessionFilterEntries(p);
+  return entries.length === 0 || (entries.length === 1 && entries[0]![0] === 'subagent' && entries[0]![1] === 'no');
 }
 
 async function sessionFacets(p: URLSearchParams, env: Env): Promise<Record<string, Record<string, number>>> {
   const facets: Record<string, Record<string, number>> = {};
 
   if (isDefaultPrimaryFilter(p)) {
-    // Fast path for the unfiltered home page: 4 covering-index queries in one batch instead of 11
-    // full scans of wide `sessions` rows (~170k narrow index entries vs 1.21M full-table rows).
-    const sessionTimeDef = FACET_DEFINITIONS.find((d) => d.key === 'session_time')!;
-    const costDef = FACET_DEFINITIONS.find((d) => d.key === 'cost')!;
+    // Fast path for the default primary-session home page (`/` and `/?subagent=no`): one bounded
+    // covering-index query per facet in a single D1 batch. Each statement stays bounded by its
+    // `LIMIT` (<= 200 rows), avoiding both full-table `sessions` scans and Cartesian GROUP BY blowup.
     const effectiveCostExpr = effectiveSubtreeUsdSql('sessions', '_ccs');
-    const costBucketCases = COST_BUCKETS.map((b) => {
-      const upper = b.max === null ? '' : ` AND ${effectiveCostExpr} < ${b.max}`;
-      return `WHEN ${effectiveCostExpr} >= ${b.min}${upper} THEN '${b.value}'`;
-    }).join(' ');
-    const [combinedRes, starRes, subagentRes, costRes] = await env.DB.batch([
-      env.DB.prepare(
-        `SELECT sessions.harness AS harness,
-                sessions.machine_id AS machine_id,
-                sessions.os AS os,
-                sessions.primary_model AS primary_model,
-                sessions.project_name AS project_name,
-                substr(sessions.started_at, 1, 10) AS session_date,
-                ${facetExpressionSql(sessionTimeDef, 'sessions')} AS session_time,
-                sessions.repo_url AS repo_url,
-                COUNT(*) AS n
-           FROM sessions
-          WHERE ${PRIMARY_SESSIONS_WHERE}
-          GROUP BY 1, 2, 3, 4, 5, 6, 7, 8`,
-      ),
-      env.DB.prepare(
-        `SELECT '1' AS v, COUNT(DISTINCT st.session_id) AS n
-           FROM starred_turns st
-           JOIN sessions ON sessions.session_id = st.session_id
-          WHERE ${PRIMARY_SESSIONS_WHERE}`,
-      ),
-      env.DB.prepare(
-        `SELECT (CASE WHEN parent_session_id IS NOT NULL OR is_sidechain = 1 THEN 'yes' ELSE 'no' END) AS v,
-                COUNT(*) AS n
-           FROM sessions
-          GROUP BY v
-          ORDER BY n DESC, v`,
-      ),
-      env.DB.prepare(
-        `WITH RECURSIVE ${childCostSumsCte()}
-         SELECT (CASE ${costBucketCases} END) AS v, COUNT(*) AS n
-           FROM sessions
-           LEFT JOIN child_cost_sums _ccs ON _ccs.session_id = sessions.session_id
-          WHERE ${PRIMARY_SESSIONS_WHERE} AND ${effectiveCostExpr} IS NOT NULL
-          GROUP BY v
-          ORDER BY ${facetOrderSql(costDef)}`,
-      ),
-    ]) as [
-      D1Result<CombinedFacetRow>,
-      D1Result<{ v: string; n: number }>,
-      D1Result<{ v: string; n: number }>,
-      D1Result<{ v: string; n: number }>,
-    ];
-
-    const grouped = new Map<string, Map<string, number>>();
-    for (const key of SINGLE_SCAN_FACET_KEYS) grouped.set(key, new Map());
-    for (const row of combinedRes.results) {
-      const count = Number(row.n);
-      for (const key of SINGLE_SCAN_FACET_KEYS) {
-        const val = row[key as keyof CombinedFacetRow];
-        if (typeof val !== 'string') continue;
-        const map = grouped.get(key)!;
-        map.set(val, (map.get(val) ?? 0) + count);
-      }
-    }
-
-    for (const definition of FACET_DEFINITIONS) {
-      if (SINGLE_SCAN_FACET_KEYS.has(definition.key)) {
-        facets[definition.key] = mergeFacetCounts(
-          sortFacetEntries(grouped.get(definition.key)!, definition),
-          selectedValues(p, definition),
-        );
-      } else if (definition.key === 'has_star') {
-        facets[definition.key] = mergeFacetCounts(
-          starRes.results.filter((r) => Number(r.n) > 0),
-          selectedValues(p, definition),
-        );
-      } else if (definition.key === 'subagent') {
-        facets[definition.key] = mergeFacetCounts(subagentRes.results, selectedValues(p, definition));
-      } else if (definition.key === 'cost') {
-        facets[definition.key] = mergeFacetCounts(
-          costRes.results.filter((r) => r.v !== null),
-          selectedValues(p, definition),
+    const statements = FACET_DEFINITIONS.map((definition) => {
+      if (definition.kind === 'has-star') {
+        return env.DB.prepare(
+          `SELECT '1' AS v, COUNT(DISTINCT st.session_id) AS n
+             FROM starred_turns st
+             JOIN sessions ON sessions.session_id = st.session_id
+            WHERE ${PRIMARY_SESSIONS_WHERE}`,
         );
       }
+      if (definition.kind === 'subagent') {
+        return env.DB.prepare(
+          `SELECT (CASE WHEN parent_session_id IS NOT NULL OR is_sidechain = 1 THEN 'yes' ELSE 'no' END) AS v,
+                  COUNT(*) AS n
+             FROM sessions
+            GROUP BY v
+            ORDER BY ${facetOrderSql(definition)}`,
+        );
+      }
+      if (definition.kind === 'cost') {
+        return env.DB.prepare(
+          `WITH RECURSIVE ${childCostSumsCte()}
+           SELECT ${costBucketSql(effectiveCostExpr)} AS v, COUNT(*) AS n
+             FROM sessions
+             LEFT JOIN child_cost_sums _ccs ON _ccs.session_id = sessions.session_id
+            WHERE ${PRIMARY_SESSIONS_WHERE} AND ${effectiveCostExpr} IS NOT NULL
+            GROUP BY v
+            ORDER BY ${facetOrderSql(definition)}`,
+        );
+      }
+      const expression = facetExpressionSql(definition, 'sessions');
+      return env.DB.prepare(
+        `SELECT ${expression} AS v, COUNT(*) AS n
+           FROM sessions
+          WHERE ${PRIMARY_SESSIONS_WHERE} AND ${expression} IS NOT NULL
+          GROUP BY v
+          ORDER BY ${facetOrderSql(definition)}
+          LIMIT ${definition.valueLimit ?? 20}`,
+      );
+    });
+    const results = await env.DB.batch<{ v: string; n: number }>(statements);
+    for (let index = 0; index < FACET_DEFINITIONS.length; index++) {
+      const definition = FACET_DEFINITIONS[index]!;
+      const rows = definition.kind === 'has-star'
+        ? results[index]!.results.filter((r) => Number(r.n) > 0)
+        : definition.kind === 'cost'
+          ? results[index]!.results.filter((r) => r.v !== null)
+          : results[index]!.results;
+      facets[definition.key] = mergeFacetCounts(rows, selectedValues(p, definition));
     }
     return facets;
   }

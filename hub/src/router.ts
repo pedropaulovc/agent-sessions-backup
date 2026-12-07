@@ -14,6 +14,7 @@ import { probeClientCert, renewCert } from './api/certs';
 import { search } from './api/search';
 import { getSession, getSessionRaw, listSessions } from './api/sessions';
 import { checkFiles, putFile } from './api/upload';
+import { detect } from './ingest/detect';
 import { viewerRoute } from './viewer/router';
 import { continueReindexRange, createReindexRange, getReindexRange } from './reindex-range';
 
@@ -28,7 +29,12 @@ function safeDecode(segment: string): string | null {
 }
 
 
-export async function route(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
+export async function route(
+ request: Request,
+ env: Env,
+ _ctx: ExecutionContext,
+ onCatalogMutation?: () => void,
+): Promise<Response> {
  const url = new URL(request.url);
 
  if (url.pathname === '/healthz') {
@@ -82,13 +88,18 @@ export async function route(request: Request, env: Env, _ctx: ExecutionContext):
  if (url.pathname.startsWith('/api/')
   || apiOAuthCallback
   || (env.ENVIRONMENT !== 'development' && env.ENVIRONMENT !== 'preview' && url.hostname === env.API_HOST)) {
-  return apiRoute(request, url, env);
+  return apiRoute(request, url, env, onCatalogMutation);
  }
- return viewerRoute(request, url, env);
+ return viewerRoute(request, url, env, onCatalogMutation);
 }
 
 
-async function apiRoute(request: Request, url: URL, env: Env): Promise<Response> {
+async function apiRoute(
+ request: Request,
+ url: URL,
+ env: Env,
+ onCatalogMutation?: () => void,
+): Promise<Response> {
 
  if (url.pathname === '/api/v1/preview/diagnostics') return previewDiagnostics(request, env);
 
@@ -118,9 +129,15 @@ async function apiRoute(request: Request, url: URL, env: Env): Promise<Response>
   //   POST ?uploadId             -> complete  DELETE ?uploadId         -> abort
   if (method === 'POST' && params.has('uploads')) return createMultipart(request, env, identity, machineId, store, relpath);
   if (method === 'PUT' && params.has('uploadId')) return uploadPart(request, env, identity, machineId, store, relpath, params);
-  if (method === 'POST' && params.has('uploadId')) return completeMultipart(request, env, identity, machineId, store, relpath, params);
+  if (method === 'POST' && params.has('uploadId')) {
+   if (detect(store, relpath, machineId).kind !== 'other') onCatalogMutation?.();
+   return completeMultipart(request, env, identity, machineId, store, relpath, params);
+  }
   if (method === 'DELETE' && params.has('uploadId')) return abortMultipart(env, identity, machineId, store, relpath, params);
-  if (method === 'PUT') return putFile(request, env, identity, machineId, store, relpath);
+  if (method === 'PUT') {
+   if (detect(store, relpath, machineId).kind !== 'other') onCatalogMutation?.();
+   return putFile(request, env, identity, machineId, store, relpath);
+  }
  }
  if (path === '/api/v1/heartbeat' && method === 'POST') return heartbeat(request, env, identity);
  // Cert renewal authenticates on the still-valid old cert (current OR prev-in-window), so it
@@ -176,15 +193,19 @@ async function apiRoute(request: Request, url: URL, env: Env): Promise<Response>
   if (rangeJobMatch && (method === 'GET' || method === 'POST')) {
    const jobId = safeDecode(rangeJobMatch[1]!);
    if (jobId === null) return Response.json({ error: 'bad_job_id' }, { status: 400 });
-   return method === 'GET' ? getReindexRange(env, jobId) : continueReindexRange(env, jobId);
+   if (method === 'GET') return getReindexRange(env, jobId);
+   onCatalogMutation?.();
+   return continueReindexRange(env, jobId);
   }
  }
  if (path === '/api/v1/admin/reindex' && method === 'POST') {
   if (identity.certSlot !== 'current') return Response.json({ error: 'admin_requires_current_cert' }, { status: 403 });
+  onCatalogMutation?.();
   return reindex(request, env, identity);
  }
  if (path === '/api/v1/admin/price-usage' && method === 'POST') {
   if (identity.certSlot !== 'current') return Response.json({ error: 'admin_requires_current_cert' }, { status: 403 });
+  onCatalogMutation?.();
   return priceUsageSlice(request, env, identity);
  }
  if (path === '/api/v1/admin/session-rollup' && method === 'POST') {

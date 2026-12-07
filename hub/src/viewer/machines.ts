@@ -29,7 +29,9 @@ export async function machinesPage(env: Env): Promise<Response> {
        GROUP BY m.machine_id ORDER BY m.machine_id`,
     ),
     env.DB.prepare(
-      `SELECT COUNT(*) AS sessions, COALESCE(SUM(block_count), 0) AS blocks FROM sessions`,
+      `SELECT COUNT(*) AS sessions,
+              COALESCE(SUM(CASE WHEN index_state != 'error' THEN block_count ELSE 0 END), 0) AS blocks
+         FROM sessions`,
     ),
     env.DB.prepare(`SELECT COALESCE(SUM(size), 0) AS raw_bytes FROM files`),
   ]) as [

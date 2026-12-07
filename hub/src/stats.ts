@@ -185,13 +185,31 @@ async function excludedSessionIds(db: D1Database): Promise<string[]> {
 }
 
 const SESSION_META_CHUNK = 500;
+const SESSION_META_FULL_SCAN_THRESHOLD = 5000;
 
 /** Attribution columns for ONLY the sessions present in `mainScan`, fetched in one D1 batch via
  * `json_each` PK lookups instead of scanning and transferring all 66k sessions on every load.
+ * Falls back to a single table scan when `sessionIds` exceeds `SESSION_META_FULL_SCAN_THRESHOLD`
+ * (e.g. `range=all`) to keep batch payload size and B-tree seeks bounded.
  * `title` is deliberately NOT selected: only twelve rows need it, and `topSessions` fetches those. */
 async function sessionMetaForIds(db: D1Database, sessionIds: readonly string[]): Promise<Map<string, SessionMeta>> {
   const map = new Map<string, SessionMeta>();
   if (sessionIds.length === 0) return map;
+  if (sessionIds.length > SESSION_META_FULL_SCAN_THRESHOLD) {
+    const res = await db
+      .prepare(`SELECT session_id, harness, machine_id, project_name, git_branch, parent_session_id FROM sessions`)
+      .all<{ session_id: string } & SessionMeta>();
+    for (const r of res.results ?? []) {
+      map.set(r.session_id, {
+        harness: r.harness,
+        machine_id: r.machine_id,
+        project_name: r.project_name,
+        git_branch: r.git_branch,
+        parent_session_id: r.parent_session_id,
+      });
+    }
+    return map;
+  }
   const statements: D1PreparedStatement[] = [];
   for (let i = 0; i < sessionIds.length; i += SESSION_META_CHUNK) {
     const chunk = sessionIds.slice(i, i + SESSION_META_CHUNK);
@@ -599,17 +617,20 @@ export async function collectStats(db: D1Database, q: StatsQuery, now: Date): Pr
 
   // Session counts and active-hours are derived directly from mainScan's MIN/MAX(u.ts) instead of
   // running a fifth full scan of `usage` + `sessions` (which tripped D1's 10s overload window).
-  const [scan, gaps, rhythm, prior] = await Promise.all([
-    mainScan(db, main),
+  // Chain sessionMetaForIds directly off mainScan so its RTT overlaps with gapHistogram and rhythm2d.
+  const mainWithMeta = mainScan(db, main).then(async (scan) => {
+    const uniqueScanSessionIds = [...new Set(scan.map((r) => r.session_id))];
+    const meta = await sessionMetaForIds(db, uniqueScanSessionIds);
+    return { scan, meta };
+  });
+  const [{ scan, meta }, gaps, rhythm, prior] = await Promise.all([
+    mainWithMeta,
     gapHistogram(db, narrow),
     rhythm2d(db, narrow, q.tzOffsetHours),
     // `all` has no prior window to compare against, and running the query anyway would scan the
     // whole table again to produce a number the UI then refuses to show.
     w.prior.from ? windowTotal(db, priorF) : Promise.resolve({ usd: 0, calls: 0, pricedCalls: 0 }),
   ]);
-
-  const uniqueScanSessionIds = [...new Set(scan.map((r) => r.session_id))];
-  const meta = await sessionMetaForIds(db, uniqueScanSessionIds);
 
   const rows = scan
     .map((r) => ({ ...r, meta: meta.get(r.session_id) }))
@@ -788,6 +809,16 @@ function distinctSessions(rows: MainRow[], key: (r: MainRow) => string | null): 
   return new Map([...seen].map(([k, v]) => [k, v.size]));
 }
 
+/** Parse a SQLite ISO timestamp as UTC epoch ms, matching SQLite `julianday()` even on bare
+ * timestamps without a `Z` or `±HH:MM` suffix (which JS `Date.parse` treats as local time). */
+function parseSqliteUtcMs(ts: string): number {
+  const trimmed = ts.trim();
+  const iso = trimmed.includes(' ') ? trimmed.replace(' ', 'T') : trimmed;
+  const hasTime = iso.includes('T');
+  const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(iso);
+  return Date.parse(hasTime && !hasTz ? `${iso}Z` : iso);
+}
+
 /** Wall-clock session count and active seconds derived from `mainScan` rows, eliminating a
  * redundant full scan of `usage` + `sessions`. Only metadata-backed sessions are counted, matching
  * the previous `JOIN sessions s` query. */
@@ -807,8 +838,8 @@ function computeSessionCounts(rows: readonly MainRow[]): { sessions: number; act
   let activeSeconds = 0;
   for (const span of spans.values()) {
     if (span.min === null || span.max === null) continue;
-    const minMs = Date.parse(span.min);
-    const maxMs = Date.parse(span.max);
+    const minMs = parseSqliteUtcMs(span.min);
+    const maxMs = parseSqliteUtcMs(span.max);
     if (Number.isFinite(minMs) && Number.isFinite(maxMs) && maxMs > minMs) {
       activeSeconds += (maxMs - minMs) / 1000;
     }

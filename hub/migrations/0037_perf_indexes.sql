@@ -36,6 +36,5 @@ CREATE INDEX IF NOT EXISTS sessions_facet_cover
     project_name,
     started_at,
     ended_at,
-    repo_url,
-    cost_usd
+    repo_url
   );

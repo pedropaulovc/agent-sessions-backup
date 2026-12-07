@@ -1,7 +1,9 @@
 import { env } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
 import worker from '../src/index';
+import { searchHitsSql } from '../src/api/search';
 import { indexDbs, indexShardFor } from '../src/index-shards';
+import { syncSessionCatalog } from '../src/session-catalog';
 import { childCostSumsCte, sessionModelCostsStatement } from '../src/session-cost';
 
 const testEnv = env as unknown as Env;
@@ -153,6 +155,110 @@ describe('performance and query-plan regressions', () => {
       ).all<{ detail: string }>();
       expect(explainDetails(costPlan.results)).toContain('COVERING INDEX sessions_parent_cost');
     }
+
+    // Shard searchHitsSql with sort=cost uses sessions_parent_cost rather than scanning all sessions.
+    const shardCostSearchPlan = await indexDbs(testEnv)[0]!.prepare(
+      `EXPLAIN QUERY PLAN ${searchHitsSql('', '', 'cost', 20, 0, true)}`,
+    ).bind('perf*').all<{ detail: string }>();
+    expect(explainDetails(shardCostSearchPlan.results)).toContain('COVERING INDEX sessions_parent_cost');
+  });
+
+  it('home-page facet queries use sessions_facet_cover and /?subagent=no hits the same fast path', async () => {
+    const plan = await testEnv.DB.prepare(
+      `EXPLAIN QUERY PLAN
+       SELECT sessions.primary_model AS v, COUNT(*) AS n
+         FROM sessions
+        WHERE sessions.parent_session_id IS NULL AND sessions.is_sidechain = 0
+          AND sessions.primary_model IS NOT NULL
+        GROUP BY v ORDER BY n DESC, v LIMIT 200`,
+    ).all<{ detail: string }>();
+    expect(explainDetails(plan.results)).toContain('COVERING INDEX sessions_facet_cover');
+
+    const { ctx, flush } = makeCtx();
+    const res = await worker.fetch(new Request(`${VIEWER}/?subagent=no`), testEnv, ctx);
+    await flush();
+    expect(res.status).toBe(200);
+  });
+
+  it('/s/:id clamps extreme ?page=1e308 instead of throwing a D1 bind error', async () => {
+    const { ctx, flush } = makeCtx();
+    const res = await worker.fetch(new Request(`${VIEWER}/s/perf-session-1?page=1e308`), testEnv, ctx);
+    await flush();
+    expect(res.status).toBe(200);
+    await res.text();
+  });
+
+  it('PUT /api/v1/files/...?uploads still triggers catalog reconciliation while POST ?uploads skips it', async () => {
+    const mainCalls: Array<{ op: string; sql: string }> = [];
+    const coldEnv: Env = {
+      ...testEnv,
+      DB: spyD1WithRawStatements(testEnv.DB, (op, sql) => mainCalls.push({ op, sql })),
+    };
+
+    // POST ?uploads (createMultipart) never touches sessions -> must skip catalog outbox polling.
+    const { ctx: ctxPost, flush: flushPost } = makeCtx();
+    const postRes = await worker.fetch(
+      new Request(`${API}/api/v1/files/perf-box/claude-projects/proj/11111111-2222-4333-8444-555555555551.jsonl?uploads`, {
+        method: 'POST',
+        headers: {
+          'x-dev-machine': 'perf-box',
+          'x-content-hash': `sha256:${'a'.repeat(64)}`,
+          'x-file-size': '10485760',
+          'x-file-mtime': '1700000000',
+        },
+      }),
+      coldEnv,
+      ctxPost,
+    );
+    await flushPost();
+    expect(postRes.status).toBe(201);
+    expect(mainCalls.some((c) => c.sql.includes('session_catalog_outbox'))).toBe(false);
+
+    // PUT ?uploads (no uploadId) dispatches to putFile -> must run catalog reconciliation.
+    mainCalls.length = 0;
+    const putBody = '{"type":"user","message":{"role":"user","content":"hi"}}\n';
+    const putBytes = new TextEncoder().encode(putBody);
+    const putHashBuf = await crypto.subtle.digest('SHA-256', putBytes);
+    const putSha = [...new Uint8Array(putHashBuf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const { ctx: ctxPut, flush: flushPut } = makeCtx();
+    const putRes = await worker.fetch(
+      new Request(`${API}/api/v1/files/perf-box/claude-projects/proj/11111111-2222-4333-8444-555555555552.jsonl?uploads`, {
+        method: 'PUT',
+        headers: {
+          'x-dev-machine': 'perf-box',
+          'x-content-hash': `sha256:${putSha}`,
+          'content-length': String(putBytes.byteLength),
+          'x-file-mtime': '1700000000',
+        },
+        body: putBody,
+      }),
+      coldEnv,
+      ctxPut,
+    );
+    await flushPut();
+    expect(putRes.status).toBe(201);
+    expect(mainCalls.some((c) => c.sql.includes('session_catalog_outbox'))).toBe(true);
+  });
+
+  it('cold-isolate syncSessionCatalog accounts for shard verification subrequests inside maxSubrequests', async () => {
+    const shardCalls: number[] = [];
+    const coldEnv: Env = {
+      ...testEnv,
+      IDX00: spyD1WithRawStatements(indexDbs(testEnv)[0]!, () => shardCalls.push(0)),
+      IDX01: spyD1WithRawStatements(indexDbs(testEnv)[1]!, () => shardCalls.push(1)),
+    };
+    // 2 unverified shards need up to 4 verification calls + 1 read + 2 apply + 1 retire = 8 calls;
+    // with maxSubrequests: 4, cold sync must stay pending without exceeding the budget.
+    const insufficient = await syncSessionCatalog(coldEnv, ['perf-session-1'], { maxSubrequests: 4 });
+    expect(insufficient.state).toBe('pending');
+    expect(insufficient.subrequests).toBe(0);
+    expect(shardCalls).toEqual([]);
+
+    // With sufficient budget, verification calls are included in reported `subrequests`.
+    const synced = await syncSessionCatalog(coldEnv, ['perf-session-1'], { maxSubrequests: 16 });
+    expect(synced.state).toBe('current');
+    // 2 verification SELECTs + 1 main read + 2 shard batches + 1 retire = 6 D1 calls.
+    expect(synced.subrequests).toBe(6);
   });
 
   it('cold-start non-shard routes touch zero shards and heartbeat skips catalog outbox polling', async () => {
@@ -282,6 +388,7 @@ describe('performance and query-plan regressions', () => {
     ]);
     expect(first.status).toBe('rejected');
     expect(second.status).toBe('fulfilled');
+    if (second.status === 'fulfilled') expect(second.value.subrequests).toBe(1);
     expect(calls).toBe(2);
   });
 });

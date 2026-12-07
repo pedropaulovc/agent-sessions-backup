@@ -104,13 +104,15 @@ const MEDIA_IDS_BY_TURN_WINDOW_SQL = `SELECT id, byte_start, block_index FROM bl
    AND ((SELECT MIN(byte_start) FROM blocks WHERE session_id = ?1 AND turn_index >= ?3) IS NULL
         OR byte_start < (SELECT MIN(byte_start) FROM blocks WHERE session_id = ?1 AND turn_index >= ?3))`;
 
+const TITLE_SCAN_PAGE_SIZE = 256;
+
 const TITLE_SCAN_SQL = `SELECT turn_index, block_index, role, btype, text
  FROM blocks
  WHERE session_id = ?1 AND on_main_path = 1
    AND role IN ('user', 'assistant') AND btype IN ('text', 'prompt') AND text IS NOT NULL
    AND (turn_index > ?2 OR (turn_index = ?2 AND block_index > ?3))
  ORDER BY turn_index, block_index
- LIMIT 256`;
+ LIMIT ${TITLE_SCAN_PAGE_SIZE}`;
 
 /** GET /s/{id}?page=N&view=chronological|effective — streamed chat transcript, one page of turns at a time. */
 export async function sessionPage(sessionId: string, url: URL, env: Env): Promise<Response> {
@@ -325,8 +327,6 @@ export async function sessionPage(sessionId: string, url: URL, env: Env): Promis
   console.log(JSON.stringify({ event: 'viewer.session', session: sessionId, page, view }));
   return new Response(stream, { headers: { 'content-type': 'text/html; charset=utf-8' } });
 }
-
-const TITLE_SCAN_PAGE_SIZE = 256;
 
 interface TitleBlockRow {
   turn_index: number;
@@ -896,10 +896,12 @@ function withView(url: URL, view: View): string {
   return u.pathname + u.search;
 }
 
+const MAX_SAFE_PAGE = Math.floor(Number.MAX_SAFE_INTEGER / TURNS_PER_PAGE);
+
 function parseRequestedPage(raw: string | null): number {
   const n = Number(raw ?? 1);
   if (!Number.isFinite(n) || n < 1) return 1;
-  return Math.floor(n);
+  return Math.min(Math.floor(n), MAX_SAFE_PAGE);
 }
 
 function prettyToolInput(text: string, name: string): string {

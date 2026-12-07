@@ -6,51 +6,10 @@ import { DAILY_CRON, WATCHDOG_CRON } from './cron/schedule';
 import { runScheduledSessionRollup } from './cron/session-rollup';
 import { runWatchdog } from './cron/watchdog';
 import { consumeParseBatch } from './ingest/consumer';
-import { detect } from './ingest/detect';
 import { indexDbs } from './index-shards';
 import { route } from './router';
 import { consumeSessionRollup } from './session-rollup-jobs';
 import { drainIndexCatalog } from './session-catalog';
-
-/** True only for mutating HTTP routes that can write to `sessions` or `starred_turns` (the two
- * tables whose triggers append to `session_catalog_outbox`). Skipping catalog reconciliation on
- * heartbeats, non-session file uploads, auth ceremonies, and multipart parts avoids tens of
- * thousands of no-op D1 reads per week. */
-function mayMutateSessionCatalog(method: string, url: URL): boolean {
-  if (method === 'GET' || method === 'HEAD') return false;
-  const path = url.pathname;
-  if (
-    path === '/api/v1/heartbeat' ||
-    path === '/api/v1/files/check' ||
-    path === '/omp-qa' ||
-    path === '/api/v1/certs/renew' ||
-    path === '/api/v1/admin/machines' ||
-    path.startsWith('/api/v1/admin/cloudflare-oauth') ||
-    path.startsWith('/login') ||
-    path === '/logout' ||
-    path.startsWith('/grant') ||
-    path.startsWith('/oauth/')
-  ) {
-    return false;
-  }
-  const fileMatch = path.match(/^\/api\/v1\/files\/([^/]+)\/([^/]+)\/(.+)$/);
-  if (fileMatch) {
-    const params = url.searchParams;
-    // Multipart open/part/abort never touch `sessions`; only complete (`POST ?uploadId`) and plain `PUT` do.
-    if (params.has('uploads')) return false;
-    if (params.has('uploadId') && method !== 'POST') return false;
-    let relpath: string;
-    try {
-      relpath = decodeURIComponent(fileMatch[3]!);
-    } catch {
-      return false;
-    }
-    const det = detect(fileMatch[2]!, relpath, fileMatch[1]!);
-    // Known non-session files (e.g. agent output/step artifacts) never touch `sessions`.
-    if (det.kind === 'other') return false;
-  }
-  return true;
-}
 
 /** One bounded catalog drain, re-queueing itself while entries remain. Throws on failure; the
  * daily chain runs it directly so a failed drain is a failed step. */
@@ -103,10 +62,15 @@ export default {
     // Validate shard bindings synchronously (fail closed on misconfiguration) without blocking
     // cold starts on 16 cross-region D1 round trips; individual shards verify lazily on first use.
     indexDbs(env);
+    // Only routes that can write to `sessions` or `starred_turns` signal catalog reconciliation,
+    // avoiding tens of thousands of no-op D1 outbox reads on heartbeats, auth, and non-session uploads.
+    let catalogTouched = false;
     try {
-      return await route(request, env, ctx);
+      return await route(request, env, ctx, () => {
+        catalogTouched = true;
+      });
     } finally {
-      if (mayMutateSessionCatalog(request.method, url)) ctx.waitUntil(reconcileCatalog(env));
+      if (catalogTouched) ctx.waitUntil(reconcileCatalog(env));
     }
   },
 
