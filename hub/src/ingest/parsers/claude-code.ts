@@ -35,11 +35,12 @@ export async function parseClaudeCode(
   let customTitle: string | undefined;
   let firstUserText: string | undefined;
   let lastMessageUuid: string | undefined;
-  let mainPathAncestry: MainPathAncestry = 'unlinked';
-  // uuid -> logical parent for EVERY parsed envelope, including non-turn metadata such as attachments.
-  // Claude links ordinary messages through those envelopes, and compaction boundaries carry the old tail in
-  // logicalParentUuid while deliberately leaving parentUuid null. The main-path walk must cross both shapes.
-  const envelopeParent = new Map<string, string | undefined>();
+  let mainPathAncestry: MainPathAncestry = 'complete';
+  // uuid -> parent link, arrival order, and whether the envelope carries Claude Code's `parentUuid`
+  // tree key (including explicit `null` roots). Flat Claude Code Cloud exports emit uuids without
+  // `parentUuid`, while local transcripts link ordinary messages through metadata envelopes (such as
+  // attachments) and compaction boundaries carry the old tail in `logicalParentUuid` with `parentUuid: null`.
+  const envelopes = new Map<string, EnvelopeAncestry>();
 
   for await (const line of lines) {
     session.stats.lines++;
@@ -59,8 +60,15 @@ export async function parseClaudeCode(
     }
     const type = typeof o.type === 'string' ? o.type : '?';
     const envelopeId = str(o.uuid);
+    const linking: EnvelopeLinking = Object.hasOwn(o, 'parentUuid') ? 'parent-field' : 'unlinked';
     const ancestryParentId = str(o.logicalParentUuid) ?? str(o.parentUuid);
-    if (envelopeId) envelopeParent.set(envelopeId, ancestryParentId);
+    if (envelopeId) {
+      envelopes.set(envelopeId, {
+        parentId: ancestryParentId,
+        linking,
+        order: session.stats.lines,
+      });
+    }
 
     if (type === 'ai-title') {
       aiTitle = str(o.title) ?? aiTitle;
@@ -73,9 +81,6 @@ export async function parseClaudeCode(
     if (type !== 'user' && type !== 'assistant' && type !== 'system') {
       session.stats.skippedLineTypes[type] = (session.stats.skippedLineTypes[type] ?? 0) + 1;
       continue;
-    }
-    if ((type === 'user' || type === 'assistant') && ancestryParentId && mainPathAncestry === 'unlinked') {
-      mainPathAncestry = 'complete';
     }
 
     session.cwd ??= str(o.cwd);
@@ -131,14 +136,21 @@ export async function parseClaudeCode(
     if (turn.blocks.length > 0 || turn.usage) session.turns.push(turn);
   }
 
-  markMainPath(session.turns, lastMessageUuid, envelopeParent, mainPathAncestry);
+  markMainPath(session.turns, lastMessageUuid, envelopes, mainPathAncestry);
   session.models = [...models];
   session.primaryModel = session.models[0];
   session.title = customTitle ?? aiTitle ?? firstUserText;
   return session;
 }
 
-type MainPathAncestry = 'unlinked' | 'complete' | 'incomplete-oversized-line';
+type MainPathAncestry = 'complete' | 'incomplete-oversized-line';
+type EnvelopeLinking = 'parent-field' | 'unlinked';
+
+interface EnvelopeAncestry {
+  parentId?: string;
+  linking: EnvelopeLinking;
+  order: number;
+}
 
 function* blocksFrom(
   content: unknown,
@@ -274,24 +286,25 @@ function extractUsage(msg: Record<string, unknown>, requestId?: string): TurnUsa
 }
 
 /**
- * Resolve each turn's main-path membership. Only user/assistant turns carrying a uuid participate in the
- * parentUuid branching structure, so only they can be "rewound" (off the main path). System turns — and any
- * turn with no uuid — are not branch points; they always stay on the main path (dropping/dimming them would be
- * wrong). Among the branch candidates, the main path is the parentUuid chain walked back from the last
- * user/assistant message; every other branch candidate is an abandoned branch.
+ * Resolve each turn's main-path membership. Only user/assistant turns carrying both a uuid and
+ * Claude Code's `parentUuid` field participate in the branching structure, so only they can be
+ * "rewound" (off the main path). System turns, turns with no uuid, and unlinked flat-export turns
+ * (no `parentUuid` key) are not branch points and stay on the main path. Among branch candidates,
+ * the main path is the parent chain walked back from the last user/assistant message; if that walk
+ * stops at an unlinked envelope rather than an explicit `parentUuid: null` root, turns at or before
+ * that unlinked boundary also fail open because ancestry cannot cross the unlinked gap.
  */
 function markMainPath(
   turns: NormalizedTurn[],
   lastUuid: string | undefined,
-  envelopeParent: Map<string, string | undefined>,
+  envelopes: Map<string, EnvelopeAncestry>,
   ancestry: MainPathAncestry,
 ): void {
-  // Fail open when ancestry cannot classify branches:
-  // - `incomplete-oversized-line`: a skipped oversized envelope may have severed the parentUuid chain.
-  // - `unlinked`: no user/assistant envelope carries a parent link (e.g., flat Claude Code Cloud exports
-  //   with uuids but no parentUuid fields); walking from lastUuid would strand on the final turn alone
-  //   and mark every preceding turn as rewound.
-  if (ancestry !== 'complete') {
+  // An oversized skipped envelope may be any missing link in the parentUuid chain. Without its uuid and
+  // parentUuid, treating retained turns outside the partial chain as abandoned can hide real conversation
+  // history. Fail open for this intentionally lossy parse; complete transcripts still get precise branch
+  // classification below.
+  if (ancestry === 'incomplete-oversized-line') {
     for (const turn of turns) turn.onMainPath = true;
     return;
   }
@@ -301,15 +314,26 @@ function markMainPath(
   // Walk the FULL parentUuid chain from the last envelope (via the all-envelopes map, so a uuid-bearing tail
   // that yielded no turn — empty/unsupported content — doesn't strand the walk); mark each KEPT turn we pass.
   const onChain = new Set<string>();
+  let unlinkedBoundaryOrder: number | undefined;
   let cursor: string | undefined = lastUuid;
-  let guard = envelopeParent.size + 1;
+  let guard = envelopes.size + 1;
   while (cursor && guard-- > 0) {
     if (byId.has(cursor)) onChain.add(cursor);
-    cursor = envelopeParent.get(cursor);
+    const meta = envelopes.get(cursor);
+    if (!meta) break;
+    if (!meta.parentId) {
+      if (meta.linking === 'unlinked') unlinkedBoundaryOrder = meta.order;
+      break;
+    }
+    cursor = meta.parentId;
   }
   for (const t of turns) {
-    const branchCandidate = t.id !== undefined && (t.role === 'user' || t.role === 'assistant');
-    t.onMainPath = !branchCandidate || onChain.has(t.id!);
+    const meta = t.id ? envelopes.get(t.id) : undefined;
+    const branchCandidate =
+      meta !== undefined && meta.linking === 'parent-field' && (t.role === 'user' || t.role === 'assistant');
+    const beforeUnlinkedBoundary =
+      unlinkedBoundaryOrder !== undefined && meta !== undefined && meta.order <= unlinkedBoundaryOrder;
+    t.onMainPath = !branchCandidate || beforeUnlinkedBoundary || onChain.has(t.id!);
   }
 }
 

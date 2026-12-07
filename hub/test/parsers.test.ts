@@ -1188,6 +1188,122 @@ describe('parseClaudeCode', () => {
     expect(byId('u2').onMainPath).toBe(true);
   });
 
+  it('classifies a root-only rewind and attachment-linked root rewind when parentUuid is explicit null', async () => {
+    const rootOnly = await parseClaudeCode(
+      readJsonlLines(
+        toStream([
+          ccUserLine({ uuid: 'u1', parentUuid: null, text: 'abandoned first prompt' }),
+          ccUserLine({ uuid: 'u2', parentUuid: null, text: 'winning root prompt' }),
+        ]),
+      ),
+      CC_SESSION_ID,
+    );
+    expect(rootOnly.turns.find((turn) => turn.id === 'u1')?.onMainPath).toBe(false);
+    expect(rootOnly.turns.find((turn) => turn.id === 'u2')?.onMainPath).toBe(true);
+
+    const withAttachment = await parseClaudeCode(
+      readJsonlLines(
+        toStream([
+          ccUserLine({ uuid: 'u1', parentUuid: null, text: 'abandoned first prompt' }),
+          JSON.stringify({ type: 'attachment', uuid: 'att1', parentUuid: 'u1', payload: { kind: 'hook' } }),
+          ccUserLine({ uuid: 'u2', parentUuid: null, text: 'winning root prompt' }),
+        ]),
+      ),
+      CC_SESSION_ID,
+    );
+    expect(withAttachment.turns.find((turn) => turn.id === 'u1')?.onMainPath).toBe(false);
+    expect(withAttachment.turns.find((turn) => turn.id === 'u2')?.onMainPath).toBe(true);
+  });
+
+  it('preserves cloud prefix and classifies local rewinds in hybrid unlinked-then-linked transcripts', async () => {
+    const lines = [
+      JSON.stringify({
+        type: 'user',
+        uuid: 'cloud-u1',
+        timestamp: '2026-11-01T05:41:09Z',
+        message: { role: 'user', content: 'Cloud turn 1' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'cloud-a1',
+        timestamp: '2026-11-01T05:41:10Z',
+        message: { role: 'assistant', model: 'claude-test-1', content: [{ type: 'text', text: 'Cloud reply 1' }] },
+      }),
+      JSON.stringify({
+        type: 'user',
+        uuid: 'cloud-u2',
+        timestamp: '2026-11-01T05:42:00Z',
+        message: { role: 'user', content: 'Cloud turn 2' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'cloud-a2',
+        timestamp: '2026-11-01T05:42:10Z',
+        message: { role: 'assistant', model: 'claude-test-1', content: [{ type: 'text', text: 'Cloud reply 2' }] },
+      }),
+      ccUserLine({ uuid: 'local-u3', parentUuid: 'cloud-a2', text: 'Local resumed prompt' }),
+      ccAssistantLine({ uuid: 'local-a3-abandoned', parentUuid: 'local-u3', text: 'Abandoned local reply' }),
+      ccAssistantLine({ uuid: 'local-a3-winner', parentUuid: 'local-u3', text: 'Winning local reply' }),
+    ];
+
+    const s = await parseClaudeCode(readJsonlLines(toStream(lines)), CC_SESSION_ID);
+    const byId = (id: string) => s.turns.find((turn) => turn.id === id)!;
+
+    expect(['cloud-u1', 'cloud-a1', 'cloud-u2', 'cloud-a2', 'local-u3', 'local-a3-winner'].every((id) => byId(id).onMainPath)).toBe(true);
+    expect(byId('local-a3-abandoned').onMainPath).toBe(false);
+  });
+
+  it('fails open for earlier linked turns when the transcript ends at an unlinked envelope', async () => {
+    const lines = [
+      ccUserLine({ uuid: 'local-u1', parentUuid: null, text: 'Local start prompt' }),
+      ccAssistantLine({ uuid: 'local-a1', parentUuid: 'local-u1', text: 'Local start reply' }),
+      JSON.stringify({
+        type: 'user',
+        uuid: 'cloud-u2',
+        timestamp: '2026-11-01T05:43:00Z',
+        message: { role: 'user', content: 'Unlinked continuation' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'cloud-a2',
+        timestamp: '2026-11-01T05:43:10Z',
+        message: { role: 'assistant', model: 'claude-test-1', content: [{ type: 'text', text: 'Unlinked reply' }] },
+      }),
+    ];
+
+    const s = await parseClaudeCode(readJsonlLines(toStream(lines)), CC_SESSION_ID);
+    expect(s.turns.map((turn) => turn.id)).toEqual(['local-u1', 'local-a1', 'cloud-u2', 'cloud-a2']);
+    expect(s.turns.every((turn) => turn.onMainPath)).toBe(true);
+  });
+
+  it('keeps flat turns on the main path when a stray envelope has a dangling parentUuid', async () => {
+    const lines = [
+      JSON.stringify({
+        type: 'user',
+        uuid: 'flat-u1',
+        timestamp: '2026-11-01T05:41:09Z',
+        message: { role: 'user', content: 'Flat start' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'stray-a1',
+        parentUuid: 'missing-external-parent',
+        timestamp: '2026-11-01T05:42:00Z',
+        message: { role: 'assistant', model: 'claude-test-1', content: [{ type: 'text', text: 'Stray linked reply' }] },
+      }),
+      JSON.stringify({
+        type: 'user',
+        uuid: 'flat-u2',
+        timestamp: '2026-11-01T05:43:00Z',
+        message: { role: 'user', content: 'Flat end' },
+      }),
+    ];
+
+    const s = await parseClaudeCode(readJsonlLines(toStream(lines)), CC_SESSION_ID);
+    expect(s.turns.map((turn) => turn.id)).toEqual(['flat-u1', 'stray-a1', 'flat-u2']);
+    expect(s.turns.every((turn) => turn.onMainPath)).toBe(true);
+  });
+
   it('caps oversized blocks and flags truncation', async () => {
     const huge = 'z'.repeat(40_000);
     const lines = [ccUserLine({ uuid: 'u1', text: huge })];

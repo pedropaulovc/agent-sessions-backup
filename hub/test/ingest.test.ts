@@ -2482,11 +2482,19 @@ describe('a re-parse keeps the stored session cost true to the surviving usage r
 describe('flat parentless Claude Code cloud exports stay on the main path and reindex cleanly', () => {
   const SID = 'c100d000-0000-4000-8000-000000000001';
   const RELPATH = `cloud-export-fixture/${SID}.jsonl`;
-  const BODY = [
+  const R2_KEY = `raw/testbox-wsl/claude/${RELPATH}`;
+  // Construct a linked root-rewind transcript whose lines have the EXACT same byte offsets and
+  // lengths as the flat cloud export below. Ingesting it first populates D1 with genuine pre-fix
+  // non-zero `row_hash` values (computed with on_main_path=0 for turns 0..2 and on_main_path=1 for
+  // turn 3) and a NULL first_interaction_title — then swapping R2 to the flat cloud export and
+  // running POST /api/v1/admin/reindex exercises the exact production retainablePrefix + row_hash
+  // mismatch path without forcing row_hash = 0.
+  const PRE_FIX_REWOUND_BODY = [
     JSON.stringify({ type: 'ai-title', title: 'Cloud export unlinked session' }),
     JSON.stringify({
       type: 'user',
       uuid: 'ce-u1',
+      parentUuid: null,
       timestamp: '2026-11-01T05:41:09.000Z',
       message: { role: 'user', content: 'cloudexport first prompt' },
     }),
@@ -2500,6 +2508,7 @@ describe('flat parentless Claude Code cloud exports stay on the main path and re
     JSON.stringify({
       type: 'assistant',
       uuid: 'ce-a1',
+      parentUuid: 'ce-u1',
       timestamp: '2026-11-01T05:42:14.000Z',
       message: {
         role: 'assistant',
@@ -2510,12 +2519,14 @@ describe('flat parentless Claude Code cloud exports stay on the main path and re
     JSON.stringify({
       type: 'user',
       uuid: 'ce-u2',
+      parentUuid: 'ce-a1',
       timestamp: '2026-11-01T05:43:00.000Z',
       message: { role: 'user', content: 'cloudexport second prompt' },
     }),
     JSON.stringify({
       type: 'assistant',
       uuid: 'ce-a2',
+      parentUuid: null,
       timestamp: '2026-11-01T05:43:10.000Z',
       message: {
         role: 'assistant',
@@ -2525,18 +2536,101 @@ describe('flat parentless Claude Code cloud exports stay on the main path and re
     }),
   ].join('\n');
 
-  it('persists on_main_path=1 for every turn, renders without rewound badges, and repairs stale rows on reindex', async () => {
-    const up = await putFile('testbox-wsl', 'claude', RELPATH, BODY);
+  const BODY = [
+    JSON.stringify({ type: 'ai-title', title: 'Cloud export unlinked session' }),
+    JSON.stringify({
+      type: 'user',
+      uuid: 'ce-u1',
+      _cloudPad0: null,
+      timestamp: '2026-11-01T05:41:09.000Z',
+      message: { role: 'user', content: 'cloudexport first prompt' },
+    }),
+    JSON.stringify({
+      type: 'system',
+      subtype: 'init',
+      uuid: 'ce-sys1',
+      cwd: '/home/user',
+      timestamp: '2026-11-01T05:42:00.000Z',
+    }),
+    JSON.stringify({
+      type: 'assistant',
+      uuid: 'ce-a1',
+      _cloudPad1: 'ce-u1',
+      timestamp: '2026-11-01T05:42:14.000Z',
+      message: {
+        role: 'assistant',
+        model: 'claude-test-1',
+        content: [{ type: 'text', text: 'cloudexport first answer' }],
+      },
+    }),
+    JSON.stringify({
+      type: 'user',
+      uuid: 'ce-u2',
+      _cloudPad2: 'ce-a1',
+      timestamp: '2026-11-01T05:43:00.000Z',
+      message: { role: 'user', content: 'cloudexport second prompt' },
+    }),
+    JSON.stringify({
+      type: 'assistant',
+      uuid: 'ce-a2',
+      _cloudPad3: null,
+      timestamp: '2026-11-01T05:43:10.000Z',
+      message: {
+        role: 'assistant',
+        model: 'claude-test-1',
+        content: [{ type: 'text', text: 'cloudexport final answer' }],
+      },
+    }),
+  ].join('\n');
+
+  it('persists on_main_path=1 for every turn, renders without rewound badges, and repairs genuine pre-fix rows on reindex', async () => {
+    // 1. Seed genuine pre-fix state: turns 0..2 stored with on_main_path=0 and real non-zero row_hash.
+    const up = await putFile('testbox-wsl', 'claude', RELPATH, PRE_FIX_REWOUND_BODY);
     expect(up.status).toBe(201);
     await drainQueue();
 
     const indexDb = indexDbFor(testEnv, SID);
-    const flags = await indexDb
-      .prepare('SELECT turn_index, on_main_path FROM blocks WHERE session_id = ?1 ORDER BY turn_index')
+    const beforeBlocks = await indexDb
+      .prepare('SELECT turn_index, byte_start, byte_len, on_main_path, row_hash FROM blocks WHERE session_id = ?1 ORDER BY turn_index')
       .bind(SID)
-      .all<{ turn_index: number; on_main_path: number }>();
-    expect(flags.results).toHaveLength(4);
-    expect(flags.results.every((row) => row.on_main_path === 1)).toBe(true);
+      .all<{ turn_index: number; byte_start: number; byte_len: number; on_main_path: number; row_hash: number }>();
+    expect(beforeBlocks.results.map((row) => row.on_main_path)).toEqual([0, 0, 0, 1]);
+    expect(beforeBlocks.results.every((row) => row.row_hash !== 0)).toBe(true);
+
+    const beforeSession = await testEnv.DB
+      .prepare('SELECT first_interaction_title FROM sessions WHERE session_id = ?1')
+      .bind(SID)
+      .first<{ first_interaction_title: string | null }>();
+    // Pre-fix, only the last turn is on_main_path=1, so first_interaction_title picks that turn instead of turn 0.
+    expect(beforeSession?.first_interaction_title).toBe('cloudexport final answer');
+
+    // 2. Replace R2 bytes with the byte-aligned flat cloud export (no parentUuid keys) and run admin reindex.
+    await testEnv.RAW.put(R2_KEY, BODY);
+    const reindexRes = await SELF.fetch(`${API}/api/v1/admin/reindex`, {
+      method: 'POST',
+      headers: { 'x-dev-machine': 'testbox-wsl', 'content-type': 'application/json' },
+      body: JSON.stringify({ prefix: `raw/testbox-wsl/claude/cloud-export-fixture/` }),
+    });
+    expect(reindexRes.status).toBe(200);
+    await drainQueue();
+
+    const afterBlocks = await indexDb
+      .prepare('SELECT turn_index, byte_start, byte_len, on_main_path, row_hash FROM blocks WHERE session_id = ?1 ORDER BY turn_index')
+      .bind(SID)
+      .all<{ turn_index: number; byte_start: number; byte_len: number; on_main_path: number; row_hash: number }>();
+    expect(afterBlocks.results).toHaveLength(4);
+    expect(afterBlocks.results.every((row) => row.on_main_path === 1)).toBe(true);
+    // Byte positions stayed identical; only row_hash (via on_main_path) broke retainablePrefix.
+    expect(afterBlocks.results.map((r) => [r.byte_start, r.byte_len])).toEqual(
+      beforeBlocks.results.map((r) => [r.byte_start, r.byte_len]),
+    );
+    expect(afterBlocks.results.slice(0, 3).every((r, i) => r.row_hash !== beforeBlocks.results[i]!.row_hash)).toBe(true);
+
+    const afterSession = await testEnv.DB
+      .prepare('SELECT first_interaction_title FROM sessions WHERE session_id = ?1')
+      .bind(SID)
+      .first<{ first_interaction_title: string | null }>();
+    expect(afterSession?.first_interaction_title).toBe('cloudexport first prompt');
 
     const chronological = await (await SELF.fetch(`${VIEWER}/s/${SID}?view=chronological`)).text();
     expect(chronological).toContain('cloudexport first prompt');
@@ -2548,26 +2642,5 @@ describe('flat parentless Claude Code cloud exports stay on the main path and re
     expect(effective).toContain('cloudexport first answer');
     expect(effective).toContain('cloudexport second prompt');
     expect(effective).toContain('cloudexport final answer');
-
-    // Simulate pre-fix indexed state where earlier turns were stored off-main-path, then reindex via prefix.
-    await indexDb
-      .prepare('UPDATE blocks SET on_main_path = 0, row_hash = 0 WHERE session_id = ?1 AND turn_index < 3')
-      .bind(SID)
-      .run();
-
-    const reindexRes = await SELF.fetch(`${API}/api/v1/admin/reindex`, {
-      method: 'POST',
-      headers: { 'x-dev-machine': 'testbox-wsl', 'content-type': 'application/json' },
-      body: JSON.stringify({ prefix: `raw/testbox-wsl/claude/cloud-export-fixture/` }),
-    });
-    expect(reindexRes.status).toBe(200);
-    await drainQueue();
-
-    const repaired = await indexDb
-      .prepare('SELECT turn_index, on_main_path FROM blocks WHERE session_id = ?1 ORDER BY turn_index')
-      .bind(SID)
-      .all<{ turn_index: number; on_main_path: number }>();
-    expect(repaired.results).toHaveLength(4);
-    expect(repaired.results.every((row) => row.on_main_path === 1)).toBe(true);
   });
 });
