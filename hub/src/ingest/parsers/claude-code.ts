@@ -35,7 +35,7 @@ export async function parseClaudeCode(
   let customTitle: string | undefined;
   let firstUserText: string | undefined;
   let lastMessageUuid: string | undefined;
-  let mainPathAncestry: MainPathAncestry = 'complete';
+  let mainPathAncestry: MainPathAncestry = 'unlinked';
   // uuid -> logical parent for EVERY parsed envelope, including non-turn metadata such as attachments.
   // Claude links ordinary messages through those envelopes, and compaction boundaries carry the old tail in
   // logicalParentUuid while deliberately leaving parentUuid null. The main-path walk must cross both shapes.
@@ -73,6 +73,9 @@ export async function parseClaudeCode(
     if (type !== 'user' && type !== 'assistant' && type !== 'system') {
       session.stats.skippedLineTypes[type] = (session.stats.skippedLineTypes[type] ?? 0) + 1;
       continue;
+    }
+    if ((type === 'user' || type === 'assistant') && ancestryParentId && mainPathAncestry === 'unlinked') {
+      mainPathAncestry = 'complete';
     }
 
     session.cwd ??= str(o.cwd);
@@ -135,7 +138,7 @@ export async function parseClaudeCode(
   return session;
 }
 
-type MainPathAncestry = 'complete' | 'incomplete-oversized-line';
+type MainPathAncestry = 'unlinked' | 'complete' | 'incomplete-oversized-line';
 
 function* blocksFrom(
   content: unknown,
@@ -283,11 +286,12 @@ function markMainPath(
   envelopeParent: Map<string, string | undefined>,
   ancestry: MainPathAncestry,
 ): void {
-  // An oversized skipped envelope may be any missing link in the parentUuid chain. Without its uuid and
-  // parentUuid, treating retained turns outside the partial chain as abandoned can hide real conversation
-  // history. Fail open for this intentionally lossy parse; complete transcripts still get precise branch
-  // classification below.
-  if (ancestry === 'incomplete-oversized-line') {
+  // Fail open when ancestry cannot classify branches:
+  // - `incomplete-oversized-line`: a skipped oversized envelope may have severed the parentUuid chain.
+  // - `unlinked`: no user/assistant envelope carries a parent link (e.g., flat Claude Code Cloud exports
+  //   with uuids but no parentUuid fields); walking from lastUuid would strand on the final turn alone
+  //   and mark every preceding turn as rewound.
+  if (ancestry !== 'complete') {
     for (const turn of turns) turn.onMainPath = true;
     return;
   }

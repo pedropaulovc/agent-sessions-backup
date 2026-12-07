@@ -1087,6 +1087,107 @@ describe('parseClaudeCode', () => {
     expect(s.stats.skippedLineTypes['oversized-line']).toBe(1);
   });
 
+  it('keeps all turns on the main path when envelopes carry uuids without parentUuid links (flat cloud exports)', async () => {
+    const lines = [
+      JSON.stringify({ type: 'ai-title', title: 'Cloud session' }),
+      JSON.stringify({ type: 'env_manager_log', uuid: 'env-1', timestamp: '2026-11-01T05:41:08Z', data: { content: 'Allocating sandbox' } }),
+      JSON.stringify({
+        type: 'user',
+        uuid: 'cloud-u1',
+        timestamp: '2026-11-01T05:41:09Z',
+        message: { role: 'user', content: 'First cloud prompt' },
+      }),
+      JSON.stringify({
+        type: 'system',
+        subtype: 'init',
+        uuid: 'cloud-sys1',
+        cwd: '/home/user',
+        timestamp: '2026-11-01T05:42:00Z',
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'cloud-a1',
+        timestamp: '2026-11-01T05:42:14Z',
+        message: { role: 'assistant', model: 'claude-test-1', content: [{ type: 'text', text: 'First cloud answer' }] },
+      }),
+      JSON.stringify({
+        type: 'user',
+        uuid: 'cloud-u2',
+        timestamp: '2026-11-01T05:43:00Z',
+        message: { role: 'user', content: 'Follow-up cloud prompt' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'cloud-a2',
+        timestamp: '2026-11-01T05:43:10Z',
+        message: { role: 'assistant', model: 'claude-test-1', content: [{ type: 'text', text: 'Final cloud answer' }] },
+      }),
+    ];
+
+    const s = await parseClaudeCode(readJsonlLines(toStream(lines)), CC_SESSION_ID);
+
+    expect(s.title).toBe('Cloud session');
+    expect(s.cwd).toBe('/home/user');
+    expect(s.turns.map((turn) => turn.id)).toEqual(['cloud-u1', 'cloud-a1', 'cloud-u2', 'cloud-a2']);
+    expect(s.turns.every((turn) => turn.onMainPath)).toBe(true);
+  });
+
+  it('keeps flat parentless transcripts on the main path even when a compact_boundary carries logicalParentUuid', async () => {
+    const lines = [
+      JSON.stringify({
+        type: 'user',
+        uuid: 'flat-u1',
+        timestamp: '2026-11-01T05:41:09Z',
+        message: { role: 'user', content: 'Before compaction' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'flat-a1',
+        timestamp: '2026-11-01T05:42:00Z',
+        message: { role: 'assistant', model: 'claude-test-1', content: [{ type: 'text', text: 'Answer before compaction' }] },
+      }),
+      JSON.stringify({
+        type: 'system',
+        subtype: 'compact_boundary',
+        uuid: 'flat-compact1',
+        logicalParentUuid: 'flat-a1',
+        content: 'Conversation compacted',
+      }),
+      JSON.stringify({
+        type: 'user',
+        uuid: 'flat-u2',
+        timestamp: '2026-11-01T05:43:00Z',
+        message: { role: 'user', content: 'After compaction' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'flat-a2',
+        timestamp: '2026-11-01T05:43:10Z',
+        message: { role: 'assistant', model: 'claude-test-1', content: [{ type: 'text', text: 'Answer after compaction' }] },
+      }),
+    ];
+
+    const s = await parseClaudeCode(readJsonlLines(toStream(lines)), CC_SESSION_ID);
+
+    expect(s.turns.map((turn) => turn.id)).toEqual(['flat-u1', 'flat-a1', 'flat-compact1', 'flat-u2', 'flat-a2']);
+    expect(s.turns.every((turn) => turn.onMainPath)).toBe(true);
+  });
+
+  it('still classifies a rewind to root when earlier user/assistant turns carry parentUuid links', async () => {
+    const lines = [
+      ccUserLine({ uuid: 'u1', text: 'original first question' }),
+      ccAssistantLine({ uuid: 'a1', parentUuid: 'u1', text: 'original answer' }),
+      ccUserLine({ uuid: 'u2', parentUuid: null, text: 'replacement root question' }),
+    ];
+
+    const s = await parseClaudeCode(readJsonlLines(toStream(lines)), CC_SESSION_ID);
+    const byId = (id: string) => s.turns.find((turn) => turn.id === id)!;
+
+    expect(byId('u1').onMainPath).toBe(false);
+    expect(byId('a1').onMainPath).toBe(false);
+    expect(byId('u2').onMainPath).toBe(true);
+  });
+
   it('caps oversized blocks and flags truncation', async () => {
     const huge = 'z'.repeat(40_000);
     const lines = [ccUserLine({ uuid: 'u1', text: huge })];

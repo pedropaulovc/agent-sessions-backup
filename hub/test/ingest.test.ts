@@ -2478,3 +2478,96 @@ describe('a re-parse keeps the stored session cost true to the surviving usage r
     });
   });
 });
+
+describe('flat parentless Claude Code cloud exports stay on the main path and reindex cleanly', () => {
+  const SID = 'c100d000-0000-4000-8000-000000000001';
+  const RELPATH = `cloud-export-fixture/${SID}.jsonl`;
+  const BODY = [
+    JSON.stringify({ type: 'ai-title', title: 'Cloud export unlinked session' }),
+    JSON.stringify({
+      type: 'user',
+      uuid: 'ce-u1',
+      timestamp: '2026-11-01T05:41:09.000Z',
+      message: { role: 'user', content: 'cloudexport first prompt' },
+    }),
+    JSON.stringify({
+      type: 'system',
+      subtype: 'init',
+      uuid: 'ce-sys1',
+      cwd: '/home/user',
+      timestamp: '2026-11-01T05:42:00.000Z',
+    }),
+    JSON.stringify({
+      type: 'assistant',
+      uuid: 'ce-a1',
+      timestamp: '2026-11-01T05:42:14.000Z',
+      message: {
+        role: 'assistant',
+        model: 'claude-test-1',
+        content: [{ type: 'text', text: 'cloudexport first answer' }],
+      },
+    }),
+    JSON.stringify({
+      type: 'user',
+      uuid: 'ce-u2',
+      timestamp: '2026-11-01T05:43:00.000Z',
+      message: { role: 'user', content: 'cloudexport second prompt' },
+    }),
+    JSON.stringify({
+      type: 'assistant',
+      uuid: 'ce-a2',
+      timestamp: '2026-11-01T05:43:10.000Z',
+      message: {
+        role: 'assistant',
+        model: 'claude-test-1',
+        content: [{ type: 'text', text: 'cloudexport final answer' }],
+      },
+    }),
+  ].join('\n');
+
+  it('persists on_main_path=1 for every turn, renders without rewound badges, and repairs stale rows on reindex', async () => {
+    const up = await putFile('testbox-wsl', 'claude', RELPATH, BODY);
+    expect(up.status).toBe(201);
+    await drainQueue();
+
+    const indexDb = indexDbFor(testEnv, SID);
+    const flags = await indexDb
+      .prepare('SELECT turn_index, on_main_path FROM blocks WHERE session_id = ?1 ORDER BY turn_index')
+      .bind(SID)
+      .all<{ turn_index: number; on_main_path: number }>();
+    expect(flags.results).toHaveLength(4);
+    expect(flags.results.every((row) => row.on_main_path === 1)).toBe(true);
+
+    const chronological = await (await SELF.fetch(`${VIEWER}/s/${SID}?view=chronological`)).text();
+    expect(chronological).toContain('cloudexport first prompt');
+    expect(chronological).toContain('cloudexport final answer');
+    expect(chronological).not.toMatch(/class="turn [^"]*rewound"/);
+
+    const effective = await (await SELF.fetch(`${VIEWER}/s/${SID}?view=effective`)).text();
+    expect(effective).toContain('cloudexport first prompt');
+    expect(effective).toContain('cloudexport first answer');
+    expect(effective).toContain('cloudexport second prompt');
+    expect(effective).toContain('cloudexport final answer');
+
+    // Simulate pre-fix indexed state where earlier turns were stored off-main-path, then reindex via prefix.
+    await indexDb
+      .prepare('UPDATE blocks SET on_main_path = 0, row_hash = 0 WHERE session_id = ?1 AND turn_index < 3')
+      .bind(SID)
+      .run();
+
+    const reindexRes = await SELF.fetch(`${API}/api/v1/admin/reindex`, {
+      method: 'POST',
+      headers: { 'x-dev-machine': 'testbox-wsl', 'content-type': 'application/json' },
+      body: JSON.stringify({ prefix: `raw/testbox-wsl/claude/cloud-export-fixture/` }),
+    });
+    expect(reindexRes.status).toBe(200);
+    await drainQueue();
+
+    const repaired = await indexDb
+      .prepare('SELECT turn_index, on_main_path FROM blocks WHERE session_id = ?1 ORDER BY turn_index')
+      .bind(SID)
+      .all<{ turn_index: number; on_main_path: number }>();
+    expect(repaired.results).toHaveLength(4);
+    expect(repaired.results.every((row) => row.on_main_path === 1)).toBe(true);
+  });
+});
