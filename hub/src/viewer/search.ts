@@ -4,6 +4,7 @@ import {
   buildSessionFilterSql,
   canonicalSessionFilterEntries,
   canonicalizeMultiValueFilters,
+  costBucketSql,
   FACET_DEFINITIONS,
   facetExpressionSql,
   facetLabelValue,
@@ -17,11 +18,17 @@ import {
   subagentSessionSql,
   SUBTREE_COST_ALIAS,
   totalTokensSql,
+  type MultiValueFilterDefinition,
 } from '../session-filters';
 import { esc, page, q } from './layout';
 import { TURNS_PER_PAGE } from './session';
 import { sessionDisplayTitle } from '../session-title';
-import { sessionSubtreeCosts, subtreeCostCte, type SubtreeCost } from '../session-cost';
+import {
+  childCostSumsCte,
+  effectiveSubtreeUsdSql,
+  sessionSubtreeCosts,
+  type SubtreeCost,
+} from '../session-cost';
 import { costCoverage, costLabel, fmtInt, fmtUsd } from './format';
 
 const SORT_OPTIONS = [
@@ -181,7 +188,7 @@ async function recentSessions(p: URLSearchParams, env: Env): Promise<RecentResul
   // A cost band is the one filter the session row cannot answer, so this page joins the rollup
   // when (and only when) one is selected.
   const result = await env.DB.prepare(
-    `${costClause ? costRollupPrefix(clause) : ''}
+    `${costClause ? costRollupPrefix() : ''}
      SELECT ${RECENT_COLUMNS}
      FROM sessions ${costClause ? costRollupJoin() : ''} ${whereOf(clause, boundary, costClause)}
      ORDER BY COALESCE(started_at, '') ${direction}, session_id ${direction} LIMIT ${limit + 1}`,
@@ -253,14 +260,14 @@ function sortedRecentSql(
 ): string {
   const paged = `LIMIT ${limit + 1} OFFSET ${offset}`;
   if (sort === 'cost') {
-    return `${costRollupPrefix(clause)}
+    return `${costRollupPrefix()}
      SELECT ${RECENT_COLUMNS}
-     FROM sessions ${costRollupJoin()} ${whereOf(costClause)}
+     FROM sessions ${costRollupJoin()} ${whereOf(clause, costClause)}
      ORDER BY (${SUBTREE_COST_ALIAS}.usd IS NULL) ASC, ${SUBTREE_COST_ALIAS}.usd DESC, sessions.session_id DESC ${paged}`;
   }
   const order = sort === 'session_time' ? sessionDurationSql('sessions') : totalTokensSql('sessions');
   // Every other sort reads the session row, and only joins the rollup when a band is selected.
-  return `${costClause ? costRollupPrefix(clause) : ''}
+  return `${costClause ? costRollupPrefix() : ''}
      SELECT ${RECENT_COLUMNS} FROM sessions ${costClause ? costRollupJoin() : ''}
      ${whereOf(clause, costClause)} ORDER BY ${order} DESC, session_id DESC ${paged}`;
 }
@@ -291,7 +298,7 @@ async function hasRecentRow(
   const boundary = recentBoundary(direction, startedAtKey(row), row.session_id, binds);
   // The probe decides whether a Previous/Next link exists, so it has to apply the same cost band
   // the page does — otherwise a filtered-out neighbour offers a page with nothing on it.
-  const sql = `${costClause ? costRollupPrefix(clause) : ''}
+  const sql = `${costClause ? costRollupPrefix() : ''}
      SELECT 1 AS found FROM sessions ${costClause ? costRollupJoin() : ''}
      ${whereOf(clause, boundary, costClause)} LIMIT 1`;
   return !!await env.DB.prepare(sql).bind(...binds).first();
@@ -327,18 +334,95 @@ function decodeRecentCursor(value: string | null): RecentCursor | null {
   }
 }
 
+const PRIMARY_SESSIONS_WHERE = 'sessions.parent_session_id IS NULL AND sessions.is_sidechain = 0';
+
+/** True when the effective filter is solely the default primary-session predicate (`/` or
+ * `/?subagent=no`). Unlocks the `sessions_primary_recent` and `sessions_facet_cover` fast paths. */
+function isDefaultPrimaryFilter(p: URLSearchParams): boolean {
+  const entries = canonicalSessionFilterEntries(p);
+  return entries.length === 0 || (entries.length === 1 && entries[0]![0] === 'subagent' && entries[0]![1] === 'no');
+}
+
 async function sessionFacets(p: URLSearchParams, env: Env): Promise<Record<string, Record<string, number>>> {
   const facets: Record<string, Record<string, number>> = {};
+
+  if (isDefaultPrimaryFilter(p)) {
+    // Fast path for the default primary-session home page (`/` and `/?subagent=no`): one bounded
+    // covering-index query per facet in a single D1 batch. Each statement stays bounded by its
+    // `LIMIT` (<= 200 rows), avoiding both full-table `sessions` scans and Cartesian GROUP BY blowup.
+    const effectiveCostExpr = effectiveSubtreeUsdSql('sessions', '_ccs');
+    const statements = FACET_DEFINITIONS.map((definition) => {
+      if (definition.kind === 'has-star') {
+        return env.DB.prepare(
+          `SELECT '1' AS v, COUNT(DISTINCT st.session_id) AS n
+             FROM starred_turns st
+             JOIN sessions ON sessions.session_id = st.session_id
+            WHERE ${PRIMARY_SESSIONS_WHERE}`,
+        );
+      }
+      if (definition.kind === 'subagent') {
+        return env.DB.prepare(
+          `SELECT (CASE WHEN parent_session_id IS NOT NULL OR is_sidechain = 1 THEN 'yes' ELSE 'no' END) AS v,
+                  COUNT(*) AS n
+             FROM sessions
+            GROUP BY v
+            ORDER BY ${facetOrderSql(definition)}`,
+        );
+      }
+      if (definition.kind === 'cost') {
+        return env.DB.prepare(
+          `WITH RECURSIVE ${childCostSumsCte()}
+           SELECT ${costBucketSql(effectiveCostExpr)} AS v, COUNT(*) AS n
+             FROM sessions
+             LEFT JOIN child_cost_sums _ccs ON _ccs.session_id = sessions.session_id
+            WHERE ${PRIMARY_SESSIONS_WHERE} AND ${effectiveCostExpr} IS NOT NULL
+            GROUP BY v
+            ORDER BY ${facetOrderSql(definition)}`,
+        );
+      }
+      const expression = facetExpressionSql(definition, 'sessions');
+      return env.DB.prepare(
+        `SELECT ${expression} AS v, COUNT(*) AS n
+           FROM sessions
+          WHERE ${PRIMARY_SESSIONS_WHERE} AND ${expression} IS NOT NULL
+          GROUP BY v
+          ORDER BY ${facetOrderSql(definition)}
+          LIMIT ${definition.valueLimit ?? 20}`,
+      );
+    });
+    const results = await env.DB.batch<{ v: string; n: number }>(statements);
+    for (let index = 0; index < FACET_DEFINITIONS.length; index++) {
+      const definition = FACET_DEFINITIONS[index]!;
+      const rows = definition.kind === 'has-star'
+        ? results[index]!.results.filter((r) => Number(r.n) > 0)
+        : definition.kind === 'cost'
+          ? results[index]!.results.filter((r) => r.v !== null)
+          : results[index]!.results;
+      facets[definition.key] = mergeFacetCounts(rows, selectedValues(p, definition));
+    }
+    return facets;
+  }
+
   const statements = FACET_DEFINITIONS.map((definition) => {
     const filter = buildSessionFilterSql(p, 'sessions', 1, definition.key);
     const expression = facetExpressionSql(definition, 'sessions');
+    // Drive `has_star` from the tiny `starred_turns` table when no cost band filters it.
+    if (definition.kind === 'has-star' && filter.costClause === '') {
+      const where = filter.clause ? `WHERE ${filter.clause}` : '';
+      return env.DB.prepare(
+        `SELECT '1' AS v, COUNT(DISTINCT st.session_id) AS n
+           FROM starred_turns st
+           JOIN sessions ON sessions.session_id = st.session_id
+           ${where}`,
+      ).bind(...filter.binds);
+    }
     // The cost facet counts sessions by a figure only the rollup knows, and every other facet has
     // to respect a cost band the caller already selected, so either reason joins it. The join is
     // one row per root, so it cannot change a count on its own.
     const rollup = definition.kind === 'cost' || filter.costClause !== '';
     const where = [filter.clause, filter.costClause, `${expression} IS NOT NULL`].filter(Boolean).join(' AND ');
     return env.DB.prepare(
-      `${rollup ? costRollupPrefix(filter.clause) : ''}
+      `${rollup ? costRollupPrefix() : ''}
        SELECT ${expression} AS v, COUNT(*) AS n FROM sessions ${rollup ? costRollupJoin() : ''}
        WHERE ${where} GROUP BY v ORDER BY ${facetOrderSql(definition)} LIMIT ${definition.valueLimit ?? 20}`,
     ).bind(...filter.binds);
@@ -346,29 +430,34 @@ async function sessionFacets(p: URLSearchParams, env: Env): Promise<Record<strin
   const results = await env.DB.batch<{ v: string; n: number }>(statements);
   for (let index = 0; index < FACET_DEFINITIONS.length; index++) {
     const definition = FACET_DEFINITIONS[index]!;
-    facets[definition.key] = mergeFacetCounts(
-      results[index]!.results,
-      selectedValues(p, definition),
-    );
+    const rows = definition.kind === 'has-star'
+      ? results[index]!.results.filter((r) => Number(r.n) > 0)
+      : results[index]!.results;
+    facets[definition.key] = mergeFacetCounts(rows, selectedValues(p, definition));
   }
   return facets;
 }
 
 /** The session-row conditions, the cost-band conditions and their shared binds.
  *
- * Two clauses rather than one because the cost band reads the rollup CTE, whose roots are the
- * sessions the row conditions match — see `SessionFilterSql.costClause`. */
+ * Two clauses rather than one because the cost band reads the rollup CTE. For the default
+ * unfiltered primary-session view, use the indexed `(parent_session_id IS NULL AND is_sidechain = 0)`
+ * predicate so `sessions_primary_recent` serves page 1 in ~101 rows instead of a full scan. */
 function sessionWhere(p: URLSearchParams): { clause: string; costClause: string; binds: string[] } {
+  if (isDefaultPrimaryFilter(p)) {
+    return { clause: PRIMARY_SESSIONS_WHERE, costClause: '', binds: [] };
+  }
   const filter = buildSessionFilterSql(p, 'sessions');
   return { clause: filter.clause, costClause: filter.costClause, binds: filter.binds };
 }
 
-/** `WITH RECURSIVE` prefix for the rollup, or nothing when no query needs it.
- *
- * Roots are the sessions matching every NON-cost condition: a band filters the rollup's output,
- * so making it a root condition would define the rollup in terms of itself. */
-function costRollupPrefix(clause: string): string {
-  return `WITH RECURSIVE ${subtreeCostCte(`SELECT session_id FROM sessions${clause ? ` WHERE ${clause}` : ''}`)} `;
+/** `WITH RECURSIVE` prefix for the rollup using the covering child-cost index (`sessions_parent_cost`). */
+function costRollupPrefix(): string {
+  return `WITH RECURSIVE ${childCostSumsCte()},
+    session_subtree_cost AS (
+      SELECT s.session_id, ${effectiveSubtreeUsdSql('s', '_ccs')} AS usd
+        FROM sessions s LEFT JOIN child_cost_sums _ccs ON _ccs.session_id = s.session_id
+    ) `;
 }
 
 function costRollupJoin(): string {

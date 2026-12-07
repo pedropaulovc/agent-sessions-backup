@@ -180,6 +180,11 @@
       "sequence": 36,
       "filename": "0036_session_catalog_outbox.sql",
       "sha256": "3c376115b8a39de21d316b40b729a0810f2ab298f9e6d0b4ae15e9a5bde9f7f0"
+    },
+    {
+      "sequence": 37,
+      "filename": "0037_perf_indexes.sql",
+      "sha256": "5fd21d14ae274f6aec3875b1cd07c8299aa93f8236ad12e9f1f96d9f267026fb"
     }
   ]
 }

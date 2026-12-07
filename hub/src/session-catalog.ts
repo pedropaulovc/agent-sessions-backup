@@ -27,7 +27,7 @@ import {
   sessionCatalogBatches,
   type SessionCatalogEntry,
 } from './index-layout.mjs';
-import { indexDbs, mapIndexDbs } from './index-shards';
+import { assertIndexLayout, indexDbs, mapIndexDbs, unverifiedShardCount } from './index-shards';
 
 /** 'current': every requested session (or the whole outbox, for a drain) reached every shard.
  * 'pending': some did not within the allowance, or the outbox still holds entries. */
@@ -62,7 +62,10 @@ const CATALOG_BULK_ENTRY_BYTES = 64 * 1024;
  * maxSubrequests allowance plus CatalogSyncResult.subrequests are what bound and report real spend.
  */
 export function sessionCatalogSyncSubrequests(env: Env, uniqueIdCount: number): number {
-  return Math.ceil(uniqueIdCount / SESSION_CATALOG_SYNC_CHUNK) * (2 + indexDbs(env).length);
+  if (uniqueIdCount <= 0) return 0;
+  // Cold isolates pay up to 2 D1 calls per unverified shard once before applying batches.
+  return unverifiedShardCount(env) * 2
+    + Math.ceil(uniqueIdCount / SESSION_CATALOG_SYNC_CHUNK) * (2 + indexDbs(env).length);
 }
 
 type CatalogRow = Record<string, unknown>;
@@ -159,6 +162,14 @@ export async function syncSessionCatalog(
   let synced = 0;
   // Every step keeps one call in reserve for the round's retirement statement.
   const affordable = (calls: number): boolean => subrequests + calls + 1 <= maxSubrequests;
+  if (unique.length > 0) {
+    const unverified = unverifiedShardCount(env);
+    if (unverified > 0) {
+      // Reserve worst-case verification (up to 2 calls per unverified shard) plus at least one sync round.
+      if (!affordable(unverified * 2 + 1 + shardCount)) return { state: 'pending', subrequests, synced };
+      subrequests += await assertIndexLayout(env);
+    }
+  }
   const applyBatch = async (statements: { sql: string; params: unknown[] }[]): Promise<void> => {
     await mapIndexDbs(env, (db) => db.batch(statements.map(({ sql, params }) => db.prepare(sql).bind(...params))));
     subrequests += shardCount;

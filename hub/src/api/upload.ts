@@ -368,29 +368,20 @@ export async function recordUploadedObject(
   // writer to race, and it never buffers the whole object) and skips this.
   if (convergeBody !== null) await convergeR2WithRow(row!.id, r2Key, sha256, convergeBody, env);
 
-  await env.DB.prepare('UPDATE machines SET last_upload_at = strftime(\'%Y-%m-%dT%H:%M:%fZ\',\'now\') WHERE machine_id = ?1')
-    .bind(machineId)
-    .run();
+  const postWriteStmts: D1PreparedStatement[] = [
+    env.DB.prepare('UPDATE machines SET last_upload_at = strftime(\'%Y-%m-%dT%H:%M:%fZ\',\'now\') WHERE machine_id = ?1')
+      .bind(machineId),
+  ];
   if ((!preservedReservation || reservedUpload) && det.sessionId) {
     // A changed-hash re-upload of the session's CURRENT canonical file just overwrote the raw
-    // object out from under the derived rows: files.parse_state flips to 'pending' above, but
-    // sessions.index_state (and the blocks/FTS it advertises) would otherwise stay 'ready' —
-    // describing the OLD bytes — until the queue consumer actually gets around to reparsing. If
-    // that message is delayed or dropped, /search and /sessions keep serving stale-but-labeled-
-    // ready content indefinitely. Flip to 'parsing' now: an honest in-progress signal, and if the
-    // message never arrives, the session is visibly stuck 'parsing' (already alertable via
-    // /status) instead of silently stale-'ready'. No-op for a brand-new session (no sessions row
-    // yet) or a non-canonical duplicate (canonical_file_id != this file's id). Hash-guarded against
-    // the concurrent-upsert-loser race — see flipOwnedSessionsToParsing.
-    await flipOwnedSessionsToParsing(row!.id, det.sessionId, sha256, env);
+    // object out from under the derived rows: flip owned sessions to 'parsing' in the same D1 batch
+    // as the machine timestamp update.
+    postWriteStmts.push(flipOwnedSessionsToParsingStatement(row!.id, det.sessionId, sha256, env));
   } else if ((!preservedReservation || reservedUpload) && det.kind === 'export-archive') {
-    // An export ZIP fans out to many per-conversation sessions and carries no det.sessionId, so the
-    // single-session flip above never runs. A changed-hash re-upload already overwrote the ZIP; flip
-    // every session this archive is canonical for to 'parsing' so /search and /sessions stop
-    // advertising the OLD bytes' blocks as 'ready' until the reparse lands (or, if the message is
-    // dropped, the sessions are visibly stuck 'parsing' — alertable — instead of silently stale).
-    await flipOwnedSessionsToParsing(row!.id, null, sha256, env);
+    postWriteStmts.push(flipOwnedSessionsToParsingStatement(row!.id, null, sha256, env));
   }
+  if (postWriteStmts.length === 1) await postWriteStmts[0]!.run();
+  else await env.DB.batch(postWriteStmts);
   // Enqueue the parse — but for the multipart path, converge FIRST so we never send a message that
   // describes bytes R2 no longer holds. Two racing completes for one path can leave this row's upsert
   // winning D1 while R2 ends up holding the OTHER upload's object; convergeMultipartRow detects that,
@@ -542,25 +533,29 @@ export async function convergeMultipartRow(
  * to every session it's canonical for). Exported so tests can drive the loser end-state directly (row
  * hash already advanced to another request's) the same way convergeR2WithRow's tests do.
  */
+function flipOwnedSessionsToParsingStatement(
+  fileId: number,
+  sessionId: string | null,
+  sha256: string,
+  env: Env,
+): D1PreparedStatement {
+  if (sessionId !== null) {
+    return env.DB.prepare(
+      "UPDATE sessions SET index_state = 'parsing' WHERE session_id = ?1 AND canonical_file_id = ?2 AND EXISTS (SELECT 1 FROM files WHERE id = ?2 AND content_hash = ?3)",
+    ).bind(sessionId, fileId, sha256);
+  }
+  return env.DB.prepare(
+    "UPDATE sessions SET index_state = 'parsing' WHERE canonical_file_id = ?1 AND EXISTS (SELECT 1 FROM files WHERE id = ?1 AND content_hash = ?2)",
+  ).bind(fileId, sha256);
+}
+
 export async function flipOwnedSessionsToParsing(
   fileId: number,
   sessionId: string | null,
   sha256: string,
   env: Env,
 ): Promise<void> {
-  if (sessionId !== null) {
-    await env.DB.prepare(
-      "UPDATE sessions SET index_state = 'parsing' WHERE session_id = ?1 AND canonical_file_id = ?2 AND EXISTS (SELECT 1 FROM files WHERE id = ?2 AND content_hash = ?3)",
-    )
-      .bind(sessionId, fileId, sha256)
-      .run();
-    return;
-  }
-  await env.DB.prepare(
-    "UPDATE sessions SET index_state = 'parsing' WHERE canonical_file_id = ?1 AND EXISTS (SELECT 1 FROM files WHERE id = ?1 AND content_hash = ?2)",
-  )
-    .bind(fileId, sha256)
-    .run();
+  await flipOwnedSessionsToParsingStatement(fileId, sessionId, sha256, env).run();
 }
 
 // Returns whether it (re)wrote R2. The `content_hash !== sha256` guard is load-bearing for BOTH

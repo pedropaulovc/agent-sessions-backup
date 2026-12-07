@@ -1,4 +1,5 @@
-import { indexDbFor } from '../index-shards';
+import { SHARD_META_SELECT_SQL } from '../index-layout.mjs';
+import { indexDbFor, isShardLayoutVerified, recordOrVerifyShardMeta, type ShardMetaRow } from '../index-shards';
 import { jsonlLineLimit, readJsonlLines } from '../ingest/jsonl';
 import { isWebHarness } from '../ingest/parse';
 import type { NormalizedBlock, NormalizedSession, NormalizedTurn } from '../ingest/normalize';
@@ -11,14 +12,17 @@ import { parseOmp } from '../ingest/parsers/omp';
 import { parseConversationById } from '../ingest/parsers/export-inbox';
 import { parsePromptLog } from '../ingest/parsers/history';
 import {
-  SESSION_COST_COLUMNS,
-  sessionModelCosts,
-  sessionSubtreeCosts,
+  foldModelCostRows,
+  sessionModelCostsStatement,
+  subtreeCostCte,
+  subtreeCostOf,
   type CostTotals,
   type ModelCacheBasis,
   type ModelCost,
+  type ModelCostRow,
   type ModelTokens,
   type SubtreeCost,
+  type SubtreeCostRow,
 } from '../session-cost';
 import { computeFirstInteractionTitle, sessionDisplayTitle, titleSkippedTurnIndices, type TitleBlock } from '../session-title';
 import { turnKeyOf } from '../turn-key';
@@ -60,64 +64,171 @@ interface SessionFile {
   content_hash: string;
 }
 
+interface SessionMetaWithFile extends SessionMeta {
+  file_store: string | null;
+  file_relpath: string | null;
+  file_r2_key: string | null;
+  file_content_hash: string | null;
+}
+
+interface PageTurnRow {
+  turn_index: number;
+  byte_start: number | null;
+  on_main_path: number;
+}
+
+interface MediaIdRow {
+  id: number;
+  byte_start: number;
+  block_index: number;
+}
+
 type View = 'chronological' | 'effective';
+
+const PAGE_TURNS_SQL = `WITH page_blocks AS (
+   SELECT turn_index, byte_start, on_main_path FROM blocks
+   WHERE session_id = ?1 AND turn_index >= ?2 AND turn_index < ?3 AND btype != 'compaction'
+ ), turn_meta AS (
+   SELECT turn_index, MAX(on_main_path) AS on_main_path FROM page_blocks GROUP BY turn_index
+ )
+ SELECT p.turn_index, p.byte_start, m.on_main_path
+ FROM page_blocks p
+ JOIN turn_meta m ON m.turn_index = p.turn_index
+ WHERE p.byte_start IS NOT NULL
+ GROUP BY p.turn_index, p.byte_start
+ ORDER BY p.turn_index, p.byte_start`;
+
+const MEDIA_IDS_BY_TURN_WINDOW_SQL = `SELECT id, byte_start, block_index FROM blocks
+ WHERE session_id = ?1 AND btype IN ('image','document')
+   AND byte_start >= COALESCE((SELECT MIN(byte_start) FROM blocks WHERE session_id = ?1 AND turn_index >= ?2), 0)
+   AND ((SELECT MIN(byte_start) FROM blocks WHERE session_id = ?1 AND turn_index >= ?3) IS NULL
+        OR byte_start < (SELECT MIN(byte_start) FROM blocks WHERE session_id = ?1 AND turn_index >= ?3))`;
+
+const TITLE_SCAN_PAGE_SIZE = 256;
+
+const TITLE_SCAN_SQL = `SELECT turn_index, block_index, role, btype, text
+ FROM blocks
+ WHERE session_id = ?1 AND on_main_path = 1
+   AND role IN ('user', 'assistant') AND btype IN ('text', 'prompt') AND text IS NOT NULL
+   AND (turn_index > ?2 OR (turn_index = ?2 AND block_index > ?3))
+ ORDER BY turn_index, block_index
+ LIMIT ${TITLE_SCAN_PAGE_SIZE}`;
 
 /** GET /s/{id}?page=N&view=chronological|effective — streamed chat transcript, one page of turns at a time. */
 export async function sessionPage(sessionId: string, url: URL, env: Env): Promise<Response> {
-  const meta = await env.DB.prepare(
-    `SELECT session_id, harness, machine_id, os, cwd, repo_url, git_branch, primary_model,
-            first_interaction_title, title, started_at, ended_at, updated_at,
-            parent_session_id, is_sidechain, turn_count, index_state, ${SESSION_COST_COLUMNS}
-     FROM sessions WHERE session_id = ?1`,
-  )
-    .bind(sessionId)
-    .first<SessionMeta>();
-  if (!meta) return notFound();
+  const view: View = url.searchParams.get('view') === 'effective' ? 'effective' : 'chronological';
+  const requestedPage = parseRequestedPage(url.searchParams.get('page'));
+  const specLo = (requestedPage - 1) * TURNS_PER_PAGE;
+  const specHi = requestedPage * TURNS_PER_PAGE;
 
-  const file = await env.DB.prepare(
-    `SELECT f.store, f.relpath, f.r2_key, f.content_hash FROM sessions s JOIN files f ON f.id = s.canonical_file_id WHERE s.session_id = ?1`,
-  )
-    .bind(sessionId)
-    .first<SessionFile>();
+  // Issue the main-DB batch and the single-shard batch in parallel (1 RTT each, instead of 12
+  // sequential D1 round trips across two regions). On a cold isolate, piggyback shard_meta
+  // verification onto the same shard batch for zero extra cold-start RTTs.
+  const shardDb = indexDbFor(env, sessionId);
+  const shardVerified = isShardLayoutVerified(env, sessionId);
+  const shardBatchStmts: D1PreparedStatement[] = [
+    ...(shardVerified ? [] : [shardDb.prepare(SHARD_META_SELECT_SQL)]),
+    shardDb.prepare('SELECT MAX(turn_index) AS m FROM blocks WHERE session_id = ?1').bind(sessionId),
+    shardDb.prepare('SELECT MIN(byte_start) AS bs FROM blocks WHERE session_id = ?1 AND turn_index >= ?2').bind(sessionId, specLo),
+    shardDb.prepare('SELECT MIN(byte_start) AS bs FROM blocks WHERE session_id = ?1 AND turn_index >= ?2').bind(sessionId, specHi),
+    shardDb.prepare(PAGE_TURNS_SQL).bind(sessionId, specLo, specHi),
+    shardDb.prepare(TITLE_SCAN_SQL).bind(sessionId, -1, -1),
+    shardDb.prepare(MEDIA_IDS_BY_TURN_WINDOW_SQL).bind(sessionId, specLo, specHi),
+  ];
+
+  const mainBatchPromise = env.DB.batch([
+    env.DB.prepare(
+      `SELECT s.session_id, s.harness, s.machine_id, s.os, s.cwd, s.repo_url, s.git_branch, s.primary_model,
+              s.first_interaction_title, s.title, s.started_at, s.ended_at, s.updated_at,
+              s.parent_session_id, s.is_sidechain, s.turn_count, s.index_state,
+              s.cost_usd, s.cost_calls, s.cost_priced_calls,
+              f.store AS file_store, f.relpath AS file_relpath, f.r2_key AS file_r2_key, f.content_hash AS file_content_hash
+       FROM sessions s
+       LEFT JOIN files f ON f.id = s.canonical_file_id
+       WHERE s.session_id = ?1`,
+    ).bind(sessionId),
+    env.DB.prepare(
+      `SELECT session_id, title FROM sessions WHERE parent_session_id = ?1 ORDER BY started_at`,
+    ).bind(sessionId),
+    env.DB.prepare(
+      `WITH RECURSIVE ${subtreeCostCte(
+        'SELECT session_id FROM sessions WHERE session_id = ?1 UNION SELECT session_id FROM sessions WHERE parent_session_id = ?1',
+      )} SELECT * FROM session_subtree_cost`,
+    ).bind(sessionId),
+    sessionModelCostsStatement(env.DB, sessionId),
+    env.DB.prepare('SELECT turn_key FROM starred_turns WHERE session_id = ?1').bind(sessionId),
+  ]);
+
+  const [mainResults, shardResults] = await Promise.all([
+    mainBatchPromise,
+    shardDb.batch(shardBatchStmts),
+  ]);
+
+  if (!shardVerified) {
+    const metaResult = shardResults[0] as D1Result<ShardMetaRow>;
+    await recordOrVerifyShardMeta(env, sessionId, metaResult.results[0]);
+  }
+  const shardOffset = shardVerified ? 0 : 1;
+
+  const metaRow = (mainResults[0] as D1Result<SessionMetaWithFile>).results[0];
+  if (!metaRow) return notFound();
+  const meta: SessionMeta = metaRow;
+  const file: SessionFile | null =
+    metaRow.file_store !== null &&
+    metaRow.file_relpath !== null &&
+    metaRow.file_r2_key !== null &&
+    metaRow.file_content_hash !== null
+      ? {
+          store: metaRow.file_store,
+          relpath: metaRow.file_relpath,
+          r2_key: metaRow.file_r2_key,
+          content_hash: metaRow.file_content_hash,
+        }
+      : null;
+
   // Cache-busting token for blob URLs, including legacy block ids retained by migration, so the
   // 1-year immutable cache is keyed on the canonical file's content hash prefix.
   const blobVersion = blobVersionOf(file?.content_hash);
   const transcriptRevision = `${file?.content_hash ?? ''}:${meta.updated_at ?? ''}`;
 
-  const view: View = url.searchParams.get('view') === 'effective' ? 'effective' : 'chronological';
-  const maxTurn = (
-    await indexDbFor(env, sessionId).prepare('SELECT MAX(turn_index) AS m FROM blocks WHERE session_id = ?1')
-      .bind(sessionId)
-      .first<{ m: number | null }>()
-  )?.m ?? null;
-  const totalPages = maxTurn === null ? 1 : Math.floor(maxTurn / TURNS_PER_PAGE) + 1;
-  const page = clampPage(url.searchParams.get('page'), totalPages);
-  const lo = (page - 1) * TURNS_PER_PAGE;
-  const hi = page * TURNS_PER_PAGE;
-
-  const children = await env.DB.prepare(
-    `SELECT session_id, title FROM sessions WHERE parent_session_id = ?1 ORDER BY started_at`,
-  )
-    .bind(sessionId)
-    .all<{ session_id: string; title: string | null }>();
-  // Header figure and per-child chips in ONE walk: both are subagent-inclusive, and the roots are
-  // the rendered page's own session plus its direct children, so the id set is bounded by the page.
-  const subtreeCosts = await sessionSubtreeCosts(env.DB, [
-    sessionId,
-    ...children.results.map((c) => c.session_id),
-  ]);
-  const modelCosts = await sessionModelCosts(env.DB, sessionId);
+  const children = (mainResults[1] as D1Result<{ session_id: string; title: string | null }>).results;
+  const subtreeCosts = new Map<string, SubtreeCost>();
+  for (const row of (mainResults[2] as D1Result<SubtreeCostRow>).results ?? []) {
+    subtreeCosts.set(row.session_id, subtreeCostOf(row));
+  }
+  const modelCosts = foldModelCostRows((mainResults[3] as D1Result<ModelCostRow>).results ?? [], sessionId);
   const starredKeys = new Set(
-    (
-      await env.DB.prepare('SELECT turn_key FROM starred_turns WHERE session_id = ?1')
-        .bind(sessionId)
-        .all<{ turn_key: string }>()
-    ).results.map((row) => row.turn_key),
+    ((mainResults[4] as D1Result<{ turn_key: string }>).results ?? []).map((row) => row.turn_key),
   );
 
-  // Page = turn_index bucket. Byte window co-monotonic with turn_index (file order), so it covers exactly [lo, hi).
-  const startByte = await firstByteFrom(env, sessionId, lo);
-  const endByte = await firstByteFrom(env, sessionId, hi);
+  const maxTurn = ((shardResults[shardOffset] as D1Result<{ m: number | null }>).results[0]?.m) ?? null;
+  const totalPages = maxTurn === null ? 1 : Math.floor(maxTurn / TURNS_PER_PAGE) + 1;
+  const page = Math.min(requestedPage, totalPages);
+
+  let startByte: number | undefined;
+  let endByte: number | undefined;
+  let pageTurns: PageTurnRow[];
+  let mediaRows: MediaIdRow[];
+  if (page === requestedPage) {
+    startByte = (shardResults[shardOffset + 1] as D1Result<{ bs: number | null }>).results[0]?.bs ?? undefined;
+    endByte = (shardResults[shardOffset + 2] as D1Result<{ bs: number | null }>).results[0]?.bs ?? undefined;
+    pageTurns = (shardResults[shardOffset + 3] as D1Result<PageTurnRow>).results;
+    mediaRows = (shardResults[shardOffset + 5] as D1Result<MediaIdRow>).results;
+  } else {
+    // Caller requested a page past totalPages; re-read only the clamped page window in one batch.
+    const lo = (page - 1) * TURNS_PER_PAGE;
+    const hi = page * TURNS_PER_PAGE;
+    const [sbRes, ebRes, ptRes, mediaRes] = await shardDb.batch([
+      shardDb.prepare('SELECT MIN(byte_start) AS bs FROM blocks WHERE session_id = ?1 AND turn_index >= ?2').bind(sessionId, lo),
+      shardDb.prepare('SELECT MIN(byte_start) AS bs FROM blocks WHERE session_id = ?1 AND turn_index >= ?2').bind(sessionId, hi),
+      shardDb.prepare(PAGE_TURNS_SQL).bind(sessionId, lo, hi),
+      shardDb.prepare(MEDIA_IDS_BY_TURN_WINDOW_SQL).bind(sessionId, lo, hi),
+    ]);
+    startByte = (sbRes as D1Result<{ bs: number | null }>).results[0]?.bs ?? undefined;
+    endByte = (ebRes as D1Result<{ bs: number | null }>).results[0]?.bs ?? undefined;
+    pageTurns = (ptRes as D1Result<PageTurnRow>).results;
+    mediaRows = (mediaRes as D1Result<MediaIdRow>).results;
+  }
 
   // Authoritative per-CONTENT-turn metadata for this page. Match it back to parsed turns by source byte
   // offset rather than ordinal position: a skipped oversized record can leave an unmatched indexed row,
@@ -125,24 +236,6 @@ export async function sessionPage(sessionId: string, url: URL, env: Env): Promis
   // offset because the first block can itself be skipped while a later block from the same turn survives.
   // The value is a queue because whole-document formats can legitimately assign several turns the same
   // synthetic source offset.
-  const pageTurns = (
-    await indexDbFor(env, sessionId).prepare(
-      `WITH page_blocks AS (
-         SELECT turn_index, byte_start, on_main_path FROM blocks
-         WHERE session_id = ?1 AND turn_index >= ?2 AND turn_index < ?3 AND btype != 'compaction'
-       ), turn_meta AS (
-         SELECT turn_index, MAX(on_main_path) AS on_main_path FROM page_blocks GROUP BY turn_index
-       )
-       SELECT p.turn_index, p.byte_start, m.on_main_path
-       FROM page_blocks p
-       JOIN turn_meta m ON m.turn_index = p.turn_index
-       WHERE p.byte_start IS NOT NULL
-       GROUP BY p.turn_index, p.byte_start
-       ORDER BY p.turn_index, p.byte_start`,
-    )
-      .bind(sessionId, lo, hi)
-      .all<{ turn_index: number; byte_start: number | null; on_main_path: number }>()
-  ).results;
   const pageTurnsByByteStart = new Map<number, Array<{ turnIndex: number; onMainPath: boolean }>>();
   for (const row of pageTurns) {
     if (row.byte_start === null) continue;
@@ -150,7 +243,8 @@ export async function sessionPage(sessionId: string, url: URL, env: Env): Promis
     queue.push({ turnIndex: row.turn_index, onMainPath: row.on_main_path === 1 });
     pageTurnsByByteStart.set(row.byte_start, queue);
   }
-  const titleScan = await loadTitleScan(env, sessionId);
+  const initialTitleRows = (shardResults[shardOffset + 4] as D1Result<TitleBlockRow>).results;
+  const titleScan = await loadTitleScan(shardDb, sessionId, initialTitleRows);
   const displayTitle = sessionDisplayTitle(
     titleScan.title || meta.first_interaction_title,
     meta.title,
@@ -160,11 +254,12 @@ export async function sessionPage(sessionId: string, url: URL, env: Env): Promis
   const titleSkippedTurns = titleScan.skipped;
 
   // Media block ids for this byte window, so <img>/<a> can point at the blob endpoint.
-  const mediaIds = await loadMediaIds(env, sessionId, startByte, endByte);
+  const mediaIds = new Map<string, number>();
+  for (const r of mediaRows) mediaIds.set(`${r.byte_start}:${r.block_index}`, r.id);
 
   const head =
     pageHead(displayTitle, undefined) +
-    renderHeader(meta, displayTitle, children.results, subtreeCosts, view, url, file, env) +
+    renderHeader(meta, displayTitle, children, subtreeCosts, view, url, file, env) +
     (view === 'effective'
       ? `<p class="muted small">Effective view — replaced/abandoned turns hidden. <a href="${esc(withView(url, 'chronological'))}">Show all</a></p>`
       : '') +
@@ -233,8 +328,6 @@ export async function sessionPage(sessionId: string, url: URL, env: Env): Promis
   return new Response(stream, { headers: { 'content-type': 'text/html; charset=utf-8' } });
 }
 
-const TITLE_SCAN_PAGE_SIZE = 256;
-
 interface TitleBlockRow {
   turn_index: number;
   block_index: number;
@@ -249,26 +342,24 @@ interface TitleScan {
   skipped: ReadonlySet<number>;
 }
 
-async function loadTitleScan(env: Env, sessionId: string): Promise<TitleScan> {
+async function loadTitleScan(
+  shardDb: D1Database,
+  sessionId: string,
+  initialRows?: readonly TitleBlockRow[],
+): Promise<TitleScan> {
   const skipped = new Set<number>();
   let lastTurn = -1;
   let lastBlock = -1;
   let pending: TitleBlock[] = [];
+  let prefetched = initialRows;
 
   for (;;) {
-    const rows = await indexDbFor(env, sessionId).prepare(
-      `SELECT turn_index, block_index, role, btype, text
-       FROM blocks
-       WHERE session_id = ?1 AND on_main_path = 1
-         AND role IN ('user', 'assistant') AND btype IN ('text', 'prompt') AND text IS NOT NULL
-         AND (turn_index > ?2 OR (turn_index = ?2 AND block_index > ?3))
-       ORDER BY turn_index, block_index
-       LIMIT ${TITLE_SCAN_PAGE_SIZE}`,
-    )
-      .bind(sessionId, lastTurn, lastBlock)
-      .all<TitleBlockRow>();
+    const batch = prefetched !== undefined
+      ? prefetched
+      : (await shardDb.prepare(TITLE_SCAN_SQL).bind(sessionId, lastTurn, lastBlock).all<TitleBlockRow>()).results;
+    prefetched = undefined;
 
-    for (const row of rows.results) {
+    for (const row of batch) {
       if (pending.length > 0 && pending[0]!.turnIndex !== row.turn_index) {
         const title = consumeTitleTurn(pending, skipped);
         if (title !== null) return { title, skipped };
@@ -284,14 +375,14 @@ async function loadTitleScan(env: Env, sessionId: string): Promise<TitleScan> {
       });
     }
 
-    if (rows.results.length === 0) {
+    if (batch.length === 0) {
       return { title: consumeTitleTurn(pending, skipped), skipped };
     }
 
-    const last = rows.results[rows.results.length - 1]!;
+    const last = batch[batch.length - 1]!;
     lastTurn = last.turn_index;
     lastBlock = last.block_index;
-    if (rows.results.length < TITLE_SCAN_PAGE_SIZE) {
+    if (batch.length < TITLE_SCAN_PAGE_SIZE) {
       return { title: consumeTitleTurn(pending, skipped), skipped };
     }
   }
@@ -305,34 +396,6 @@ function consumeTitleTurn(turn: TitleBlock[], skipped: Set<number>): string | nu
     return null;
   }
   return computeFirstInteractionTitle(turn);
-}
-
-/** Byte offset of the first block at or after turn_index `from`, or undefined when none exists (past the end). */
-async function firstByteFrom(env: Env, sessionId: string, from: number): Promise<number | undefined> {
-  const row = await indexDbFor(env, sessionId).prepare(
-    'SELECT MIN(byte_start) AS bs FROM blocks WHERE session_id = ?1 AND turn_index >= ?2',
-  )
-    .bind(sessionId, from)
-    .first<{ bs: number | null }>();
-  return row?.bs ?? undefined;
-}
-
-async function loadMediaIds(
-  env: Env,
-  sessionId: string,
-  startByte: number | undefined,
-  endByte: number | undefined,
-): Promise<Map<string, number>> {
-  const map = new Map<string, number>();
-  const rows = await indexDbFor(env, sessionId).prepare(
-    `SELECT id, byte_start, block_index FROM blocks
-     WHERE session_id = ?1 AND btype IN ('image','document')
-       AND byte_start >= ?2 AND (?3 IS NULL OR byte_start < ?3)`,
-  )
-    .bind(sessionId, startByte ?? 0, endByte ?? null)
-    .all<{ id: number; byte_start: number; block_index: number }>();
-  for (const r of rows.results) map.set(`${r.byte_start}:${r.block_index}`, r.id);
-  return map;
 }
 
 async function parseRange(
@@ -833,10 +896,12 @@ function withView(url: URL, view: View): string {
   return u.pathname + u.search;
 }
 
-function clampPage(raw: string | null, totalPages: number): number {
+const MAX_SAFE_PAGE = Math.floor(Number.MAX_SAFE_INTEGER / TURNS_PER_PAGE);
+
+function parseRequestedPage(raw: string | null): number {
   const n = Number(raw ?? 1);
   if (!Number.isFinite(n) || n < 1) return 1;
-  return Math.min(Math.floor(n), totalPages);
+  return Math.min(Math.floor(n), MAX_SAFE_PAGE);
 }
 
 function prettyToolInput(text: string, name: string): string {

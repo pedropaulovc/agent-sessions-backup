@@ -67,12 +67,23 @@ export async function runModelPriceSync(env: Env): Promise<void> {
         // models most in need of it and never starves one: a model with no price row at all sorts
         // ahead of every priced one (NULL sorts first under ASC), and among priced models the
         // oldest fetch wins. Each run therefore advances the frontier.
-        `SELECT u.model AS model, MAX(p.fetched_at) AS newest
-           FROM usage u
-           LEFT JOIN model_prices p ON p.model = u.model
-          WHERE u.model IS NOT NULL
-          GROUP BY u.model
-          ORDER BY newest ASC, u.model ASC`,
+        //
+        // Loose index scan on `usage_model`: jumps directly from one distinct model to the next
+        // (O(M log N) seeks for ~50-100 distinct models) instead of joining ~2M usage rows against
+        // `model_prices` before grouping (which read 11M+ rows and tripped D1's 10s overload).
+        `WITH RECURSIVE distinct_models(model) AS (
+           SELECT MIN(model) FROM usage WHERE model IS NOT NULL
+           UNION ALL
+           SELECT (SELECT MIN(model) FROM usage WHERE model > dm.model)
+             FROM distinct_models dm
+            WHERE dm.model IS NOT NULL
+         )
+         SELECT dm.model AS model, MAX(p.fetched_at) AS newest
+           FROM distinct_models dm
+           LEFT JOIN model_prices p ON p.model = dm.model
+          WHERE dm.model IS NOT NULL
+          GROUP BY dm.model
+          ORDER BY newest ASC, dm.model ASC`,
       ).all<{
         model: string;
       }>()

@@ -64,44 +64,39 @@ export function indexDbFor(env: Env, sessionId: string): D1Database {
   return dbs[indexShardForSessionId(sessionId, dbs.length)]!;
 }
 
-const MAX_SHARD_CONCURRENCY = 4;
+export type ShardLayoutMode = 'verified' | 'unverified';
 
-/** Runs `read` against every shard with bounded concurrency; results stay in shard order. */
+/** Runs `read` against every shard in parallel; results stay in shard order.
+ * Verifies each shard's recorded layout once per isolate before invoking `read` unless
+ * `layoutMode` is `'unverified'` (used only for read-only size probes that must isolate per-shard faults). */
 export async function mapIndexDbs<T>(
   env: Env,
   read: (db: D1Database, shard: number) => Promise<T>,
+  layoutMode: ShardLayoutMode = 'verified',
 ): Promise<T[]> {
   const dbs = indexDbs(env);
-  const results = new Array<T>(dbs.length);
-  let next = 0;
-  const worker = async (): Promise<void> => {
-    while (next < dbs.length) {
-      const shard = next;
-      next += 1;
-      results[shard] = await read(dbs[shard]!, shard);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(MAX_SHARD_CONCURRENCY, dbs.length) }, worker));
-  return results;
+  const count = dbs.length;
+  return Promise.all(
+    dbs.map(async (db, shard) => {
+      if (layoutMode === 'verified') await ensureShardLayout(db, shard, count);
+      return read(db, shard);
+    }),
+  );
 }
 
-interface ShardMetaRow {
+export interface ShardMetaRow {
   shard_index: number;
   shard_count: number;
   layout: string;
   next_block_id: number;
 }
 
-// Verified (database, shard, count) identities for this isolate. A failed check is not cached.
-const verifiedLayouts = new WeakMap<D1Database, Promise<string>>();
+// Verified (database, shard, count) identities for this isolate. Only resolved strings are cached —
+// never in-flight Promises, because Cloudflare Workers forbids awaiting a Promise created by
+// another request once that request ends (handle_cross_request_promise_resolution -> Error 1101).
+const verifiedLayouts = new WeakMap<D1Database, string>();
 
-async function verifyShard(db: D1Database, shard: number, count: number): Promise<string> {
-  // D1 batch returns one result per statement, in order.
-  const [, selected] = await db.batch([
-    db.prepare(SHARD_META_INIT_SQL).bind(shard, count, INDEX_LAYOUT, indexIdBase(shard)),
-    db.prepare(SHARD_META_SELECT_SQL),
-  ]) as [D1Result, D1Result<ShardMetaRow>];
-  const meta = selected.results[0];
+function validateShardMeta(meta: ShardMetaRow | null | undefined, shard: number, count: number): string {
   const binding = indexShardBindingName(shard);
   if (!meta) throw new IndexLayoutError(`index shard ${binding} has no shard_meta row`);
   if (meta.layout !== INDEX_LAYOUT || meta.shard_index !== shard || meta.shard_count !== count) {
@@ -116,28 +111,118 @@ async function verifyShard(db: D1Database, shard: number, count: number): Promis
   return `${shard}/${count}`;
 }
 
+async function verifyShard(
+  db: D1Database,
+  shard: number,
+  count: number,
+): Promise<{ identity: string; subrequests: number }> {
+  // Fast read-only path for initialized shards: avoids opening a D1 write transaction on every
+  // cold start. Falls back to the idempotent INSERT+SELECT batch only when shard_meta is empty.
+  const existing = await db.prepare(SHARD_META_SELECT_SQL).first<ShardMetaRow>();
+  if (existing) return { identity: validateShardMeta(existing, shard, count), subrequests: 1 };
+  // D1 batch returns one result per statement, in order.
+  const [, selected] = await db.batch([
+    db.prepare(SHARD_META_INIT_SQL).bind(shard, count, INDEX_LAYOUT, indexIdBase(shard)),
+    db.prepare(SHARD_META_SELECT_SQL),
+  ]) as [D1Result, D1Result<ShardMetaRow>];
+  return { identity: validateShardMeta(selected.results[0], shard, count), subrequests: 2 };
+}
+
+/** Verifies one shard once per isolate and returns the number of D1 subrequests issued (0, 1, or 2). */
+async function ensureShardLayout(db: D1Database, shard: number, count: number): Promise<number> {
+  const identity = `${shard}/${count}`;
+  const cached = verifiedLayouts.get(db);
+  if (cached !== undefined) {
+    if (cached !== identity) {
+      throw new IndexLayoutError(`index shard ${indexShardBindingName(shard)} was verified as ${cached}, now bound as ${identity}`);
+    }
+    return 0;
+  }
+  const { identity: verified, subrequests } = await verifyShard(db, shard, count);
+  if (verified !== identity) {
+    throw new IndexLayoutError(`index shard ${indexShardBindingName(shard)} was verified as ${verified}, now bound as ${identity}`);
+  }
+  verifiedLayouts.set(db, verified);
+  return subrequests;
+}
+
+/** Number of configured shards not yet verified in this isolate (each costs up to 2 D1 calls). */
+export function unverifiedShardCount(env: Env): number {
+  const dbs = indexDbs(env);
+  const count = dbs.length;
+  let unverified = 0;
+  for (let shard = 0; shard < count; shard += 1) {
+    const cached = verifiedLayouts.get(dbs[shard]!);
+    const identity = `${shard}/${count}`;
+    if (cached !== undefined && cached !== identity) {
+      throw new IndexLayoutError(`index shard ${indexShardBindingName(shard)} was verified as ${cached}, now bound as ${identity}`);
+    }
+    if (cached === undefined) unverified += 1;
+  }
+  return unverified;
+}
+
+/** True when the shard owning `sessionId` has already been verified in this isolate. */
+export function isShardLayoutVerified(env: Env, sessionId: string): boolean {
+  const dbs = indexDbs(env);
+  const shard = indexShardForSessionId(sessionId, dbs.length);
+  const db = dbs[shard]!;
+  const cached = verifiedLayouts.get(db);
+  const identity = `${shard}/${dbs.length}`;
+  if (cached !== undefined && cached !== identity) {
+    throw new IndexLayoutError(`index shard ${indexShardBindingName(shard)} was verified as ${cached}, now bound as ${identity}`);
+  }
+  return cached === identity;
+}
+
+/**
+ * Verifies a `SHARD_META_SELECT_SQL` row piggybacked onto a caller's own shard batch, avoiding an
+ * extra cold-start round trip. Falls back to full init+verify if the shard has no row yet.
+ */
+export async function recordOrVerifyShardMeta(
+  env: Env,
+  sessionId: string,
+  meta: ShardMetaRow | null | undefined,
+): Promise<void> {
+  const dbs = indexDbs(env);
+  const shard = indexShardForSessionId(sessionId, dbs.length);
+  const db = dbs[shard]!;
+  if (meta) {
+    const identity = `${shard}/${dbs.length}`;
+    const cached = verifiedLayouts.get(db);
+    if (cached !== undefined && cached !== identity) {
+      throw new IndexLayoutError(`index shard ${indexShardBindingName(shard)} was verified as ${cached}, now bound as ${identity}`);
+    }
+    const verified = validateShardMeta(meta, shard, dbs.length);
+    verifiedLayouts.set(db, verified);
+    return;
+  }
+  await ensureShardLayout(db, shard, dbs.length);
+}
+
+/** Verifies only the single shard that owns `sessionId`, returning its D1 binding and verification subrequest count. */
+export async function assertShardLayoutFor(
+  env: Env,
+  sessionId: string,
+): Promise<{ db: D1Database; subrequests: number }> {
+  const dbs = indexDbs(env);
+  const shard = indexShardForSessionId(sessionId, dbs.length);
+  const db = dbs[shard]!;
+  const subrequests = await ensureShardLayout(db, shard, dbs.length);
+  return { db, subrequests };
+}
+
 /**
  * Records each shard's identity on first use (shard_meta is written only when absent) and verifies
  * the recorded layout, shard index and count against this Worker's bindings. Cached per isolate
- * after success: one D1 call per shard on first use, none afterwards.
+ * after success: 1–2 D1 calls per unverified shard on first use, 0 afterwards. Returns total D1
+ * subrequests issued.
  */
-export async function assertIndexLayout(env: Env): Promise<void> {
-  const count = indexDbs(env).length;
-  await mapIndexDbs(env, async (db, shard) => {
-    const identity = `${shard}/${count}`;
-    let check = verifiedLayouts.get(db);
-    if (!check) {
-      check = verifyShard(db, shard, count);
-      verifiedLayouts.set(db, check);
-      check.catch(() => {
-        if (verifiedLayouts.get(db) === check) verifiedLayouts.delete(db);
-      });
-    }
-    const verified = await check;
-    if (verified !== identity) {
-      throw new IndexLayoutError(`index shard ${indexShardBindingName(shard)} was verified as ${verified}, now bound as ${identity}`);
-    }
-  });
+export async function assertIndexLayout(env: Env): Promise<number> {
+  const dbs = indexDbs(env);
+  const count = dbs.length;
+  const costs = await Promise.all(dbs.map((db, shard) => ensureShardLayout(db, shard, count)));
+  return costs.reduce((total, n) => total + n, 0);
 }
 
 /**

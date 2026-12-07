@@ -343,8 +343,6 @@ export async function listSessions(url: URL, env: Env): Promise<Response> {
   // if this table grows large enough for that to matter.
   const orderBy = "ORDER BY COALESCE(started_at, '') DESC, session_id ASC";
 
-  const indexedThrough = await computeIndexedThrough(env, p);
-
   /** One page's query for `fetchLimit` rows after `cursor` (or from the top if null),
    * respecting the base filters above. Rebuilds WHERE per call since the keyset boundary
    * changes page to page (unlike a fixed OFFSET, which was the whole problem). */
@@ -356,10 +354,18 @@ export async function listSessions(url: URL, env: Env): Promise<Response> {
     return { sql: `SELECT * FROM sessions ${where} ${orderBy} LIMIT ${fetchLimit}`, binds };
   };
 
-  if (p.get('format') !== 'ndjson') {
-    const cursor = decodeSessionsCursor(p.get('cursor'));
-    const { sql, binds } = pageQuery(cursor, limit + 1);
-    const rows = await env.DB.prepare(sql).bind(...binds).all<SessionRow>();
+  const [indexedThrough, rows] = p.get('format') !== 'ndjson'
+    ? await Promise.all([
+        computeIndexedThrough(env, p),
+        (() => {
+          const cursor = decodeSessionsCursor(p.get('cursor'));
+          const { sql, binds } = pageQuery(cursor, limit + 1);
+          return env.DB.prepare(sql).bind(...binds).all<SessionRow>();
+        })(),
+      ])
+    : [await computeIndexedThrough(env, p), null];
+
+  if (rows !== null) {
     const hasMore = rows.results.length > limit;
     const page = hasMore ? rows.results.slice(0, limit) : rows.results;
     const last = page.at(-1);

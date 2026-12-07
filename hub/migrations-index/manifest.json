@@ -13,6 +13,11 @@
       "sequence": 2,
       "filename": "0002_session_title_search.sql",
       "sha256": "491ab7743882b1b6aa343719208626cd327bf609fc5ab1f97476c7897225f840"
+    },
+    {
+      "sequence": 3,
+      "filename": "0003_perf_indexes.sql",
+      "sha256": "aaf7fe620c8f3e4f5613689ea6a46b64d6d2bc3d780bbc3fca8c546f6b29b278"
     }
   ]
 }

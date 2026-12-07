@@ -210,7 +210,7 @@ export async function runWatchdog(env: Env): Promise<void> {
   console.log(JSON.stringify({ event: 'hub.watchdog.run', machine_count: machineCount, roster_ok: rosterOk }));
 
   await probeDatabaseSize(env.DB, 'main');
-  await mapIndexDbs(env, (db, shard) => probeDatabaseSize(db, indexShardBindingName(shard)));
+  await mapIndexDbs(env, (db, shard) => probeDatabaseSize(db, indexShardBindingName(shard)), 'unverified');
 }
 
 async function probeDatabaseSize(db: D1Database, database: string): Promise<void> {

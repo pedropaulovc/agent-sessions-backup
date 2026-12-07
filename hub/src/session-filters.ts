@@ -106,12 +106,9 @@ function bucketCaseSql(
   return `(CASE ${cases} END)`;
 }
 
-/** The cost band a session falls in, read from the joined rollup rather than from its own row.
- *
- * `alias` is deliberately unused: the band is a property of the session's whole subtree, which is
- * `SUBTREE_COST_ALIAS`, not of the `sessions` row the other facets read. */
-export function costBucketSql(): string {
-  return bucketCaseSql(`${SUBTREE_COST_ALIAS}.usd`, COST_BUCKETS);
+/** The cost band a session falls in, read from the joined rollup (or a custom SQL expression). */
+export function costBucketSql(valueExpr = `${SUBTREE_COST_ALIAS}.usd`): string {
+  return bucketCaseSql(valueExpr, COST_BUCKETS);
 }
 
 export function facetExpressionSql(definition: MultiValueFilterDefinition, alias: string): string {

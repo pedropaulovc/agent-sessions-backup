@@ -17,7 +17,7 @@ import {
   type MultiValueFilterDefinition,
 } from '../session-filters';
 import { sessionDisplayTitle } from '../session-title';
-import { subtreeCostCte } from '../session-cost';
+import { childCostSumsCte, effectiveSubtreeUsdSql, subtreeCostCte } from '../session-cost';
 
 export const DEFAULT_RESULT_PAGE_SIZE = 100;
 const SHARD_HIT_PAGE_SIZE = 256;
@@ -74,26 +74,14 @@ function compareFacets(
   return b.n - a.n || compareText(a.v, b.v);
 }
 
-/** The rolled-up cost the `cost` sort orders by, joined in only for that sort.
- *
- * The other sorts order by an expression over the session row this query already joins. Cost
- * cannot: the figure the list shows includes a session's subagent DESCENDANTS, which lives in the
- * recursive CTE in src/session-cost.ts rather than in a column. Its roots are every session the
- * caller's filter matches — the same clause and the same bound parameters as the outer WHERE,
- * reused rather than re-bound — so an unfiltered search rolls up `sessions` and nothing else. It
- * never reads `usage`, which is the point of storing the per-session subtotal on the row.
- *
- * Rooted at `sessions`, NOT at the sessions the FTS query hits, even though the hit set is the
- * smaller root set for a selective term. Deriving the roots from `blocks_fts` would have to
- * DISTINCT the term's whole postings list — unbounded by the page's LIMIT, because the ordering
- * depends on every hit session's cost — and `blocks` is the largest table in the schema. On the
- * sanitized local corpus (15 sessions, 6,351 blocks) the term `result` matches 4,450 blocks in 10
- * sessions: ~8,900 rows read to name 10 roots, against 15 to name every root there is. The
- * sessions-rooted form has a ceiling that does not move with the query; the hit-rooted one is a
- * scan whose size the caller chooses.
- */
-function costRollupCte(where: string): string {
-  return `WITH RECURSIVE ${subtreeCostCte(`SELECT s.session_id FROM sessions s WHERE 1 = 1 ${where}`)} `;
+/** The rolled-up cost the `cost` sort and cost-band filter join against, using the covering
+ * `sessions_parent_cost` index on index shards instead of seeding all catalog rows into a recursive CTE. */
+function costRollupCte(): string {
+  return `WITH RECURSIVE ${childCostSumsCte()},
+    session_subtree_cost AS (
+      SELECT s.session_id, ${effectiveSubtreeUsdSql('s', '_ccs')} AS usd
+        FROM sessions s LEFT JOIN child_cost_sums _ccs ON _ccs.session_id = s.session_id
+    ) `;
 }
 
 function costRollupJoin(): string {
@@ -138,7 +126,7 @@ export function searchHitsSql(
                           bm25(session_titles_fts) AS rank
                      FROM session_titles_fts JOIN sessions s ON s.rowid = session_titles_fts.rowid
                     WHERE session_titles_fts MATCH ?1` : ''}`;
-  return `${cost ? costRollupCte(where) : ''}SELECT b.id, b.session_id, b.turn_index, b.block_index, b.role, b.btype, b.tool_name, b.ts,
+  return `${cost ? costRollupCte() : ''}SELECT b.id, b.session_id, b.turn_index, b.block_index, b.role, b.btype, b.tool_name, b.ts,
                  b.match_kind, b.snip, b.rank,
                  s.harness, s.machine_id, s.os, s.cwd, s.repo_url, s.primary_model, ${subagentSessionSql('s')} AS subagent,
                  s.first_interaction_title, s.title AS stored_title, s.started_at, s.index_state,
@@ -248,6 +236,94 @@ export async function runSearch(url: URL, env: Env, opts: { facets?: boolean } =
     return ftsProbeOk(db, '"x"');
   };
   const sort = p.get('sort');
+
+  // Build shard facet statements so hits + facets execute in ONE D1 batch per shard (1 cross-region
+  // RTT across all 16 shards instead of 2 sequential 4-wave fan-outs). Unselected column/date/time
+  // facets share identical filters: materialize their matched sessions once per shard and UNION ALL
+  // per-facet single-column GROUP BY branches so FTS runs once while response rows stay O(sum of
+  // single-column cardinalities). Cost rollups are rooted ONLY at matched sessions (~15 rows)
+  // instead of all 66k sessions in the catalog replica (which read 5.87M rows across 16 shards).
+  const isSharedFacet = (d: MultiValueFilterDefinition): boolean =>
+    d.kind === 'column' || d.kind === 'session-date' || d.kind === 'session-time';
+  const sharedFacets = wantFacets
+    ? FACET_DEFINITIONS.filter((d) => isSharedFacet(d) && selectedValues(p, d).length === 0)
+    : [];
+  const sharedKeySet = new Set(sharedFacets.map((d) => d.key));
+  const separateFacets = wantFacets
+    ? FACET_DEFINITIONS.filter((d) => !sharedKeySet.has(d.key))
+    : [];
+
+  const matchedSessionsSql = (shard: number): string => {
+    const titleSessions = `SELECT s.session_id FROM session_titles_fts
+      JOIN sessions s ON s.rowid = session_titles_fts.rowid WHERE session_titles_fts MATCH ?1`;
+    return `SELECT b.session_id FROM blocks_fts
+      JOIN blocks b ON b.id = blocks_fts.rowid WHERE blocks_fts MATCH ?1
+      ${shard === 0 ? 'UNION' : 'EXCEPT'} ${titleSessions}`;
+  };
+
+  const matchedCostPrefix = (shard: number, filtered: string): string =>
+    `WITH RECURSIVE matched(session_id) AS MATERIALIZED (${matchedSessionsSql(shard)}),
+          ${subtreeCostCte(`SELECT m.session_id FROM matched m JOIN sessions s ON s.session_id = m.session_id WHERE 1 = 1${filtered}`)}`;
+
+  const buildShardFacetStatements = (db: D1Database, match: string, shard: number): D1PreparedStatement[] => {
+    const statements: D1PreparedStatement[] = [];
+    if (sharedFacets.length > 0) {
+      const baseFiltered = sessionFilter.clause ? ` AND ${sessionFilter.clause}` : '';
+      const baseBanded = sessionFilter.costClause ? ` AND ${sessionFilter.costClause}` : '';
+      const rollup = sessionFilter.costClause !== '';
+      const cols = sharedFacets.map((d, i) => `${facetExpressionSql(d, 's')} AS f${i}`).join(', ');
+      // `matched` deduplicates session_id via UNION/EXCEPT and joins 1:1 to `sessions` (and
+      // `session_subtree_cost`), so each row in `matched_sessions` is one distinct session.
+      // Unpivot with `json_each` instead of N-way `UNION ALL` (which hits D1's compound SELECT
+      // term cap of 5) so FTS runs once per shard while output stays O(sum of column cardinalities).
+      const facetIndexes = JSON.stringify(sharedFacets.map((_, i) => i));
+      const valueCase = sharedFacets.map((_, i) => `WHEN ${i} THEN f${i}`).join(' ');
+      const unpivotSelect = `SELECT CAST(j.value AS INTEGER) AS k,
+              (CASE CAST(j.value AS INTEGER) ${valueCase} END) AS v,
+              COUNT(*) AS n
+         FROM matched_sessions
+         JOIN json_each('${facetIndexes}') j
+        GROUP BY 1, 2
+       HAVING v IS NOT NULL`;
+      const sql = rollup
+        ? `${matchedCostPrefix(shard, baseFiltered)},
+           matched_sessions AS MATERIALIZED (
+             SELECT ${cols}
+               FROM matched JOIN sessions s ON s.session_id = matched.session_id
+               ${costRollupJoin()}
+              WHERE 1 = 1${baseFiltered}${baseBanded}
+           )
+           ${unpivotSelect}`
+        : `WITH matched_sessions AS MATERIALIZED (
+             SELECT ${cols}
+               FROM (${matchedSessionsSql(shard)}) matched JOIN sessions s ON s.session_id = matched.session_id
+              WHERE 1 = 1${baseFiltered}
+           )
+           ${unpivotSelect}`;
+      statements.push(db.prepare(sql).bind(match, ...sessionFilter.binds));
+    }
+    for (const definition of separateFacets) {
+      const filter = buildSessionFilterSql(p, 's', 2, definition.key);
+      const filtered = filter.clause ? ` AND ${filter.clause}` : '';
+      const expression = facetExpressionSql(definition, 's');
+      const rollup = definition.kind === 'cost' || filter.costClause !== '';
+      const banded = filter.costClause ? ` AND ${filter.costClause}` : '';
+      const sql = rollup
+        ? `${matchedCostPrefix(shard, filtered)}
+           SELECT ${expression} AS v, COUNT(DISTINCT s.session_id) AS n
+             FROM matched JOIN sessions s ON s.session_id = matched.session_id
+             ${costRollupJoin()}
+            WHERE 1 = 1${filtered}${banded} AND ${expression} IS NOT NULL
+            GROUP BY v ORDER BY ${facetOrderSql(definition)}`
+        : `SELECT ${expression} AS v, COUNT(DISTINCT s.session_id) AS n
+             FROM (${matchedSessionsSql(shard)}) matched JOIN sessions s ON s.session_id = matched.session_id
+            WHERE 1 = 1${filtered} AND ${expression} IS NOT NULL
+            GROUP BY v ORDER BY ${facetOrderSql(definition)}`;
+      statements.push(db.prepare(sql).bind(match, ...filter.binds));
+    }
+    return statements;
+  };
+
   const readPage = async (db: D1Database, match: string, localOffset: number, includeTitles: boolean): Promise<SearchRow[] | null> => {
     try {
       const rows = await db.prepare(
@@ -259,18 +335,45 @@ export async function runSearch(url: URL, env: Env, opts: { facets?: boolean } =
       return null;
     }
   };
-  const run = async (match: string): Promise<SearchRow[] | null> => {
+
+  const readInitialShard = async (
+    db: D1Database,
+    match: string,
+    shard: number,
+  ): Promise<{ rows: SearchRow[]; facetResults: D1Result<Record<string, unknown>>[] } | null> => {
+    if (!wantFacets) {
+      const rows = await readPage(db, match, 0, shard === 0);
+      return rows === null ? null : { rows, facetResults: [] };
+    }
+    const hitsStmt = db.prepare(
+      searchHitsSql(where, costWhere, sort, shardPageSize, 0, shard === 0),
+    ).bind(match, ...binds);
+    try {
+      const batchResults = await db.batch([hitsStmt, ...buildShardFacetStatements(db, match, shard)]);
+      return {
+        rows: (batchResults[0] as D1Result<SearchRow>).results,
+        facetResults: batchResults.slice(1) as D1Result<Record<string, unknown>>[],
+      };
+    } catch (e) {
+      if (!(await isInvalidUserQuery(db, match))) throw e;
+      return null;
+    }
+  };
+
+  const run = async (
+    match: string,
+  ): Promise<{ merged: SearchRow[]; shardFacets: D1Result<Record<string, unknown>>[][] } | null> => {
     // Do not allocate offset+limit hits per shard. Each sorted stream holds one bounded page;
     // only the stream whose head wins the merge can need another page.
     const dbs = indexDbs(env);
-    const initial = await mapIndexDbs(env, (db, shard) => readPage(db, match, 0, shard === 0));
-    if (initial.some((rows) => rows === null)) return null;
-    const streams = initial.map((rows, shard) => ({
+    const initial = await mapIndexDbs(env, (db, shard) => readInitialShard(db, match, shard));
+    if (initial.some((item) => item === null)) return null;
+    const streams = initial.map((item, shard) => ({
       db: dbs[shard]!,
-      rows: rows!,
+      rows: item!.rows,
       position: 0,
-      nextOffset: rows!.length,
-      done: rows!.length <= shardPageSize,
+      nextOffset: item!.rows.length,
+      done: item!.rows.length <= shardPageSize,
     }));
     const head = (shard: number): SearchRow => {
       const stream = streams[shard]!;
@@ -311,7 +414,7 @@ export async function runSearch(url: URL, env: Env, opts: { facets?: boolean } =
         parent = child;
       }
     }
-    return merged;
+    return { merged, shardFacets: initial.map((item) => item!.facetResults) };
   };
 
   // Prefix-match the final term (including a quoted phrase's final term), leaving explicit
@@ -321,14 +424,14 @@ export async function runSearch(url: URL, env: Env, opts: { facets?: boolean } =
   // The fallback can also be invalid (e.g. an embedded NUL); keep effectiveMatch null then so
   // facets do not inherit a match string already known to be broken.
   const match = q.endsWith('*') || q.endsWith(')') ? q : `${q}*`;
-  let rows = await run(match);
+  let outcome = await run(match);
   let effectiveMatch: string | null = match;
-  if (!rows) {
+  if (!outcome) {
     const quoted = `"${q.replaceAll('"', '""')}"*`;
-    rows = await run(quoted);
-    effectiveMatch = rows ? quoted : null;
+    outcome = await run(quoted);
+    effectiveMatch = outcome ? quoted : null;
   }
-  const results = rows ?? [];
+  const results = outcome?.merged ?? [];
 
   const returnedResults = results.slice(0, limit);
 
@@ -366,46 +469,33 @@ export async function runSearch(url: URL, env: Env, opts: { facets?: boolean } =
   }));
 
   const facets: Record<string, Record<string, number>> = {};
-  // effectiveMatch is null when even the quoted-phrase fallback was invalid FTS5 — a query this
-  // facets clause would ALSO reject. Skip it and report empty facets rather than retrying with a
-  // match string already known to be broken.
-  if (wantFacets && effectiveMatch !== null) {
-    const shardFacets = await mapIndexDbs(env, async (db, shard) => {
-      const statements = FACET_DEFINITIONS.map((definition) => {
-        const filter = buildSessionFilterSql(p, 's', 2, definition.key);
-        const filtered = filter.clause ? ` AND ${filter.clause}` : '';
-        const expression = facetExpressionSql(definition, 's');
-        // Complete catalog replicas keep descendant costs exact even when a child belongs
-        // to another shard. Omit only this facet's own selected predicate, as before.
-        const rollup = definition.kind === 'cost' || filter.costClause !== '';
-        const banded = filter.costClause ? ` AND ${filter.costClause}` : '';
-        // Every title is emitted from shard zero, regardless of its transcript's home shard.
-        // Count title-matching sessions there only; other shards subtract them from their block
-        // match set. UNION also counts a title+block session only once on shard zero.
-        const titleSessions = `SELECT s.session_id FROM session_titles_fts
-          JOIN sessions s ON s.rowid = session_titles_fts.rowid WHERE session_titles_fts MATCH ?1`;
-        const matchedSessions = `SELECT b.session_id FROM blocks_fts
-          JOIN blocks b ON b.id = blocks_fts.rowid WHERE blocks_fts MATCH ?1
-          ${shard === 0 ? 'UNION' : 'EXCEPT'} ${titleSessions}`;
-        return db.prepare(
-          `${rollup ? costRollupCte(filter.clause ? `AND ${filter.clause}` : '') : ''}` +
-          `SELECT ${expression} AS v, COUNT(DISTINCT s.session_id) AS n
-           FROM (${matchedSessions}) matched JOIN sessions s ON s.session_id = matched.session_id
-           ${rollup ? costRollupJoin() : ''}
-           WHERE 1 = 1${filtered}${banded} AND ${expression} IS NOT NULL
-           GROUP BY v ORDER BY ${facetOrderSql(definition)}`,
-        ).bind(effectiveMatch, ...filter.binds);
-      });
-      return db.batch<{ v: string; n: number }>(statements);
-    });
-    for (let index = 0; index < FACET_DEFINITIONS.length; index++) {
-      const definition = FACET_DEFINITIONS[index]!;
-      const counts = new Map<string, number>();
-      for (const shard of shardFacets) {
-        for (const row of shard[index]!.results) {
+  if (wantFacets && effectiveMatch !== null && outcome) {
+    const facetCountsByKey = new Map<string, Map<string, number>>();
+    for (const definition of FACET_DEFINITIONS) facetCountsByKey.set(definition.key, new Map());
+
+    const separateOffset = sharedFacets.length > 0 ? 1 : 0;
+    for (const shardResult of outcome.shardFacets) {
+      if (sharedFacets.length > 0) {
+        const sharedRows = (shardResult[0]?.results ?? []) as Array<{ k: number; v: string; n: number }>;
+        for (const row of sharedRows) {
+          const definition = sharedFacets[Number(row.k)];
+          if (!definition || typeof row.v !== 'string') continue;
+          const counts = facetCountsByKey.get(definition.key)!;
           counts.set(row.v, (counts.get(row.v) ?? 0) + Number(row.n));
         }
       }
+      for (let index = 0; index < separateFacets.length; index++) {
+        const definition = separateFacets[index]!;
+        const counts = facetCountsByKey.get(definition.key)!;
+        const rows = (shardResult[separateOffset + index]?.results ?? []) as Array<{ v: string; n: number }>;
+        for (const row of rows) {
+          counts.set(row.v, (counts.get(row.v) ?? 0) + Number(row.n));
+        }
+      }
+    }
+
+    for (const definition of FACET_DEFINITIONS) {
+      const counts = facetCountsByKey.get(definition.key)!;
       // A value below every shard's local top-N can still be a global winner. Apply the
       // established ordering/limit only after summing ALL groups, then retain selections.
       const ordered = [...counts].map(([v, n]) => ({ v, n }))

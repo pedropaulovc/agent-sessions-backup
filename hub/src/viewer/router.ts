@@ -2,7 +2,7 @@ import { originOk, readSession } from '../auth/session';
 import { webauthnRoute } from '../auth/webauthn';
 import { readGrantBrowserRoute } from '../auth/read-grants';
 import { previewBearerTokenOk, previewHumanIdentity, PREVIEW_SESSION_COOKIE } from '../auth/identity';
-import { indexDbFor } from '../index-shards';
+import { assertShardLayoutFor } from '../index-shards';
 import { syncSessionCatalog } from '../session-catalog';
 import { assetEndpoint } from './assets';
 import { blobEndpoint } from './blob';
@@ -22,8 +22,13 @@ import { statsPage } from './stats';
  * `preview:open` prints) sets the `__Host` session cookie and every later request rides
  * it. There is no login page, passkey surface, or production session in preview.
  */
-export async function viewerRoute(request: Request, url: URL, env: Env): Promise<Response> {
-  const res = await viewerResponse(request, url, env);
+export async function viewerRoute(
+  request: Request,
+  url: URL,
+  env: Env,
+  onCatalogMutation?: () => void,
+): Promise<Response> {
+  const res = await viewerResponse(request, url, env, onCatalogMutation);
   // A viewer URL ends in the session id, and an OMP subagent id ends in `.jsonl`
   // (`omp:<parent>:<Agent>.jsonl`). Firefox sniffs that path suffix and hands the response to its
   // JSON Lines viewer even though it is `text/html`, so the transcript renders as a column of
@@ -37,7 +42,12 @@ export async function viewerRoute(request: Request, url: URL, env: Env): Promise
   return sniffProof;
 }
 
-async function viewerResponse(request: Request, url: URL, env: Env): Promise<Response> {
+async function viewerResponse(
+  request: Request,
+  url: URL,
+  env: Env,
+  onCatalogMutation?: () => void,
+): Promise<Response> {
   // Preview has no local login or WebAuthn surface. Those routes would create/read a
   // production viewer session and must never be reachable through PR code.
   if (env.ENVIRONMENT !== 'preview') {
@@ -77,7 +87,7 @@ async function viewerResponse(request: Request, url: URL, env: Env): Promise<Res
   if (request.method === 'GET') {
     res = await handle(url, env);
   } else if (request.method === 'POST') {
-    res = await handlePost(request, url, env);
+    res = await handlePost(request, url, env, onCatalogMutation);
   } else {
     res = new Response('method not allowed', { status: 405 });
   }
@@ -135,7 +145,12 @@ function handle(url: URL, env: Env): Promise<Response> {
   );
 }
 
-async function handlePost(request: Request, url: URL, env: Env): Promise<Response> {
+async function handlePost(
+  request: Request,
+  url: URL,
+  env: Env,
+  onCatalogMutation?: () => void,
+): Promise<Response> {
   const turnStar = url.pathname.match(/^\/s\/([^/]+)\/turns\/(\d+)\/(star|unstar)$/);
   if (!turnStar) return new Response('not found', { status: 404 });
   if (!originOk(request)) return new Response('forbidden', { status: 403 });
@@ -172,7 +187,8 @@ async function handlePost(request: Request, url: URL, env: Env): Promise<Respons
   ) {
     return new Response('stale transcript', { status: 409 });
   }
-  const present = await indexDbFor(env, sessionId).prepare(
+  const { db: shardDb } = await assertShardLayoutFor(env, sessionId);
+  const present = await shardDb.prepare(
     `SELECT 1 AS present FROM blocks
      WHERE session_id = ?1 AND file_id = ?2 AND turn_index = ?3 AND btype != 'compaction'
      LIMIT 1`,
@@ -184,6 +200,7 @@ async function handlePost(request: Request, url: URL, env: Env): Promise<Respons
   // The shard existence check is not a cross-database transaction. Ingest invalidates main
   // readiness before replacing blocks; this main-only CAS rechecks that same source revision
   // and canonical file before either mutation can commit.
+  onCatalogMutation?.();
   const revisionGuard = `SELECT 1
     FROM sessions s JOIN files f ON f.id = s.canonical_file_id
     WHERE s.session_id = ?1

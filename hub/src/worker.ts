@@ -6,7 +6,7 @@ import { DAILY_CRON, WATCHDOG_CRON } from './cron/schedule';
 import { runScheduledSessionRollup } from './cron/session-rollup';
 import { runWatchdog } from './cron/watchdog';
 import { consumeParseBatch } from './ingest/consumer';
-import { assertIndexLayout } from './index-shards';
+import { indexDbs } from './index-shards';
 import { route } from './router';
 import { consumeSessionRollup } from './session-rollup-jobs';
 import { drainIndexCatalog } from './session-catalog';
@@ -57,13 +57,20 @@ async function runDailyD1Maintenance(env: Env): Promise<void> {
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const path = new URL(request.url).pathname;
-    if (path === '/healthz' || env.INDEX_MODE === 'maintenance') return route(request, env, ctx);
-    await assertIndexLayout(env);
+    const url = new URL(request.url);
+    if (url.pathname === '/healthz' || env.INDEX_MODE === 'maintenance') return route(request, env, ctx);
+    // Validate shard bindings synchronously (fail closed on misconfiguration) without blocking
+    // cold starts on 16 cross-region D1 round trips; individual shards verify lazily on first use.
+    indexDbs(env);
+    // Only routes that can write to `sessions` or `starred_turns` signal catalog reconciliation,
+    // avoiding tens of thousands of no-op D1 outbox reads on heartbeats, auth, and non-session uploads.
+    let catalogTouched = false;
     try {
-      return await route(request, env, ctx);
+      return await route(request, env, ctx, () => {
+        catalogTouched = true;
+      });
     } finally {
-      if (request.method !== 'GET' && request.method !== 'HEAD') ctx.waitUntil(reconcileCatalog(env));
+      if (catalogTouched) ctx.waitUntil(reconcileCatalog(env));
     }
   },
 
@@ -72,7 +79,7 @@ export default {
       for (const message of batch.messages) message.retry({ delaySeconds: 60 });
       return;
     }
-    await assertIndexLayout(env);
+    indexDbs(env);
     const catalog = batch.messages.find((message) => 'kind' in message.body && message.body.kind === 'index-catalog');
     if (catalog) {
       for (const message of batch.messages) {
@@ -113,7 +120,7 @@ export default {
 
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     if (env.INDEX_MODE === 'maintenance') return;
-    await assertIndexLayout(env);
+    indexDbs(env);
     // WATCHDOG_CRON = observability watchdog (per-machine heartbeat-age gauge + D1 size).
     // DAILY_CRON = the R2 staging sweep alongside the sequential D1 maintenance chain.
     if (controller.cron === WATCHDOG_CRON) {
