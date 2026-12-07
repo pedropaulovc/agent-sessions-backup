@@ -1,6 +1,7 @@
 /** GET /s/{id}/blob/{block_id}?v={hash} — serve an indexed image/document from R2. */
 
-import { indexDbFor } from '../index-shards';
+import { SHARD_META_SELECT_SQL } from '../index-layout.mjs';
+import { indexDbFor, isShardLayoutVerified, recordOrVerifyShardMeta, type ShardMetaRow } from '../index-shards';
 import { MAX_CODEX_JSONL_LINE_BYTES } from '../ingest/jsonl';
 import { imageMediaType } from '../ingest/normalize';
 import { blobVersionOf } from './session';
@@ -35,13 +36,24 @@ export async function blobEndpoint(sessionId: string, blockId: string, url: URL,
   const id = Number(blockId);
   if (!Number.isSafeInteger(id) || id < 0) return notFound();
 
-  const block = await indexDbFor(env, sessionId).prepare(
+  const shardDb = indexDbFor(env, sessionId);
+  const blockStmt = shardDb.prepare(
     `SELECT byte_start, byte_len, block_index, btype, media_byte_start,
             media_byte_len, media_type, file_id
      FROM blocks WHERE id = ?1 AND session_id = ?2`,
-  )
-    .bind(id, sessionId)
-    .first<IndexedBlockRow>();
+  ).bind(id, sessionId);
+  let block: IndexedBlockRow | null;
+  if (isShardLayoutVerified(env, sessionId)) {
+    block = await blockStmt.first<IndexedBlockRow>();
+  } else {
+    // Piggyback shard_meta verification onto the single-shard read to avoid an extra cold-start RTT.
+    const [metaRes, blockRes] = await shardDb.batch([
+      shardDb.prepare(SHARD_META_SELECT_SQL),
+      blockStmt,
+    ]) as [D1Result<ShardMetaRow>, D1Result<IndexedBlockRow>];
+    await recordOrVerifyShardMeta(env, sessionId, metaRes.results[0]);
+    block = blockRes.results[0] ?? null;
+  }
   if (!block) return notFound();
   const file = await env.DB.prepare(
     'SELECT r2_key, content_hash, harness, size, parse_state FROM files WHERE id = ?1',

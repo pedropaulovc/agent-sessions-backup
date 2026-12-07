@@ -28,7 +28,8 @@ interface AssetFile {
 }
 
 const MAX_ASSET_CANDIDATES = 32;
-const HMAC_KEY_CACHE = new Map<string, Promise<CryptoKey>>();
+// Cache resolved CryptoKeys only — never in-flight Promises (cross-request Promise resolution -> Error 1101).
+const HMAC_KEY_CACHE = new Map<string, CryptoKey>();
 const TEXT_ENCODER = new TextEncoder();
 
 function signingSecret(env: Env): string | undefined {
@@ -75,18 +76,16 @@ function base64UrlToBytes(value: string): Uint8Array | undefined {
 
 async function hmacKey(secret: string): Promise<CryptoKey> {
   const cached = HMAC_KEY_CACHE.get(secret);
-  const pending = crypto.subtle.importKey(
+  if (cached) return cached;
+  const key = await crypto.subtle.importKey(
     'raw',
     TEXT_ENCODER.encode(secret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign', 'verify'],
-  ).catch((error) => {
-    HMAC_KEY_CACHE.delete(secret);
-    throw error;
-  });
-  HMAC_KEY_CACHE.set(secret, pending);
-  return pending;
+  );
+  HMAC_KEY_CACHE.set(secret, key);
+  return key;
 }
 
 async function signature(sessionId: string, digest: string, fileName: string, exp: number, env: Env): Promise<string | undefined> {

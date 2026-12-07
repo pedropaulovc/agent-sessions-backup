@@ -174,28 +174,50 @@ export interface SessionMeta {
   parent_session_id: string | null;
 }
 
-/** Every session's attribution columns, read in one pass.
- *
- * This exists so the main usage scan does not have to JOIN. `sessions` is 31k rows and scanning
- * it costs 3ms; joining it to 300k usage rows costs ~290k extra rows read and, measured, 1.2s.
- * Attribution, outliers and the session-column filters are all resolved against this map instead.
- *
- * `title` is deliberately NOT selected: it is the one wide column here, and it is needed for
- * twelve rows, which `topSessions` fetches by id.
- */
-async function sessionMeta(db: D1Database): Promise<Map<string, SessionMeta>> {
+/** Prompt-log session ids, fetched via the `sessions_facets` index (~7 rows instead of scanning
+ * all 66k sessions up front). */
+async function excludedSessionIds(db: D1Database): Promise<string[]> {
   const rows = await db
-    .prepare(`SELECT session_id, harness, machine_id, project_name, git_branch, parent_session_id FROM sessions`)
-    .all<{ session_id: string } & SessionMeta>();
-  return new Map(
-    (rows.results ?? []).map((r) => [
-      r.session_id,
-      {
-        harness: r.harness, machine_id: r.machine_id, project_name: r.project_name, git_branch: r.git_branch,
+    .prepare(`SELECT session_id FROM sessions WHERE harness = ?1`)
+    .bind(EXCLUDED_HARNESS)
+    .all<{ session_id: string }>();
+  return (rows.results ?? []).map((r) => r.session_id);
+}
+
+const SESSION_META_CHUNK = 500;
+
+/** Attribution columns for ONLY the sessions present in `mainScan`, fetched in one D1 batch via
+ * `json_each` PK lookups instead of scanning and transferring all 66k sessions on every load.
+ * `title` is deliberately NOT selected: only twelve rows need it, and `topSessions` fetches those. */
+async function sessionMetaForIds(db: D1Database, sessionIds: readonly string[]): Promise<Map<string, SessionMeta>> {
+  const map = new Map<string, SessionMeta>();
+  if (sessionIds.length === 0) return map;
+  const statements: D1PreparedStatement[] = [];
+  for (let i = 0; i < sessionIds.length; i += SESSION_META_CHUNK) {
+    const chunk = sessionIds.slice(i, i + SESSION_META_CHUNK);
+    statements.push(
+      db.prepare(
+        `SELECT s.session_id, s.harness, s.machine_id, s.project_name, s.git_branch, s.parent_session_id
+           FROM json_each(?1) j
+           JOIN sessions s ON s.session_id = j.value`,
+      ).bind(JSON.stringify(chunk)),
+    );
+  }
+  const results = statements.length === 1
+    ? [await statements[0]!.all<{ session_id: string } & SessionMeta>()]
+    : await db.batch<{ session_id: string } & SessionMeta>(statements);
+  for (const res of results) {
+    for (const r of res.results ?? []) {
+      map.set(r.session_id, {
+        harness: r.harness,
+        machine_id: r.machine_id,
+        project_name: r.project_name,
+        git_branch: r.git_branch,
         parent_session_id: r.parent_session_id,
-      },
-    ]),
-  );
+      });
+    }
+  }
+  return map;
 }
 
 /** The half-open window a range covers, plus the equally-sized window immediately before it.
@@ -322,6 +344,8 @@ async function mainScan(db: D1Database, f: Filters): Promise<MainRow[]> {
       `SELECT u.session_id AS session_id,
               u.model AS model,
               ${DEPTH_CASE} AS band,
+              MIN(u.ts) AS min_ts,
+              MAX(u.ts) AS max_ts,
               COUNT(*) AS calls,
               COUNT(u.usd) AS priced_calls,
               SUM(u.usd) AS usd,
@@ -372,7 +396,9 @@ interface ScanRow {
 interface MainRow extends ScanRow {
   session_id: string;
   band: string | null;
-  /** Attached from `sessionMeta` after the scan, never selected in SQL. */
+  min_ts: string | null;
+  max_ts: string | null;
+  /** Attached from `sessionMetaForIds` after the scan, never selected in SQL. */
   meta?: SessionMeta;
 }
 
@@ -562,32 +588,28 @@ export async function collectStats(db: D1Database, q: StatsQuery, now: Date): Pr
   // No `loadPrices` here any more. The catalog was loaded on every page load solely to feed
   // `costOfUsage` and to build the epoch CASE; with costs stored, the read path needs no rates at
   // all, and that is one query and one round trip gone from every request.
-  const meta = await sessionMeta(db);
-  // The sessions whose usage must never appear on this page. `prompt-log` is a synthetic harness:
-  // a single row spans months, so it wins any ranking it is allowed into while describing no
-  // session anyone worked in. There are 7 of them against 31k sessions — which is why passing the
-  // ids beats joining 300k usage rows to find them — and `meta` is already loaded, so this costs
-  // no query of its own.
-  const excludedIds = [...meta].filter(([, m]) => m.harness === EXCLUDED_HARNESS).map(([id]) => id);
+  const excludedIds = await excludedSessionIds(db);
 
   // The main scan never joins: it is grouped by session_id, so session-column filters are applied
-  // against `meta` afterwards. The three narrow panels return pre-aggregated shapes with no
-  // session to filter on later, so those DO join whenever a session filter is set.
+  // against `meta` afterwards. The narrow panels return pre-aggregated shapes with no session left
+  // to filter on later, so those join `sessions` only when a session-column filter is active.
   const main = filters(q, w.current, { excludedIds, sessionFilterMode: 'memory' });
   const narrow = filters(q, w.current, { excludedIds, sessionFilterMode: 'sql' });
   const priorF = filters(q, w.prior, { excludedIds, sessionFilterMode: 'sql' });
 
-  // Every query issued at once. Run sequentially these total ~4.3s against the production table;
-  // in parallel the page waits only for the slowest.
-  const [scan, gaps, rhythm, counts, prior] = await Promise.all([
+  // Session counts and active-hours are derived directly from mainScan's MIN/MAX(u.ts) instead of
+  // running a fifth full scan of `usage` + `sessions` (which tripped D1's 10s overload window).
+  const [scan, gaps, rhythm, prior] = await Promise.all([
     mainScan(db, main),
     gapHistogram(db, narrow),
     rhythm2d(db, narrow, q.tzOffsetHours),
-    sessionCounts(db, narrow),
     // `all` has no prior window to compare against, and running the query anyway would scan the
     // whole table again to produce a number the UI then refuses to show.
     w.prior.from ? windowTotal(db, priorF) : Promise.resolve({ usd: 0, calls: 0, pricedCalls: 0 }),
   ]);
+
+  const uniqueScanSessionIds = [...new Set(scan.map((r) => r.session_id))];
+  const meta = await sessionMetaForIds(db, uniqueScanSessionIds);
 
   const rows = scan
     .map((r) => ({ ...r, meta: meta.get(r.session_id) }))
@@ -595,6 +617,8 @@ export async function collectStats(db: D1Database, q: StatsQuery, now: Date): Pr
     // usage row whose session was deleted; such a row can satisfy no session filter, and counting
     // it under an unfiltered view is correct — its tokens were still burned.
     .filter((r) => matchesSessionFilters(r.meta, q));
+
+  const counts = computeSessionCounts(rows);
 
   const byModel = foldByKey(rows, (r) => r.model ?? null);
   const byBand = foldByKey(rows, (r) => r.band ?? null);
@@ -764,24 +788,32 @@ function distinctSessions(rows: MainRow[], key: (r: MainRow) => string | null): 
   return new Map([...seen].map(([k, v]) => [k, v.size]));
 }
 
-async function sessionCounts(db: D1Database, f: Filters): Promise<{ sessions: number; activeSeconds: number }> {
-  // Wall-clock is measured over the SESSIONS that have usage in the window, from the session's own
-  // first to last turn — not from sessions.started_at/ended_at, which span the whole session even
-  // when only part of it falls inside the range. A session with no parseable timestamps
-  // contributes 0 rather than dropping out, so the denominator never silently shrinks.
-  const row = await db
-    .prepare(
-      `SELECT COUNT(*) AS sessions, COALESCE(SUM(secs), 0) AS active_seconds FROM (
-         SELECT u.session_id,
-                MAX(0, (julianday(MAX(u.ts)) - julianday(MIN(u.ts))) * 86400) AS secs
-         FROM usage u JOIN sessions s ON s.session_id = u.session_id
-         ${f.where}
-         GROUP BY u.session_id
-       )`,
-    )
-    .bind(...f.binds)
-    .first<{ sessions: number; active_seconds: number }>();
-  return { sessions: Number(row?.sessions ?? 0), activeSeconds: Number(row?.active_seconds ?? 0) };
+/** Wall-clock session count and active seconds derived from `mainScan` rows, eliminating a
+ * redundant full scan of `usage` + `sessions`. Only metadata-backed sessions are counted, matching
+ * the previous `JOIN sessions s` query. */
+function computeSessionCounts(rows: readonly MainRow[]): { sessions: number; activeSeconds: number } {
+  const spans = new Map<string, { min: string | null; max: string | null }>();
+  for (const r of rows) {
+    if (!r.meta) continue;
+    let span = spans.get(r.session_id);
+    if (!span) {
+      span = { min: r.min_ts, max: r.max_ts };
+      spans.set(r.session_id, span);
+      continue;
+    }
+    if (r.min_ts !== null && (span.min === null || r.min_ts < span.min)) span.min = r.min_ts;
+    if (r.max_ts !== null && (span.max === null || r.max_ts > span.max)) span.max = r.max_ts;
+  }
+  let activeSeconds = 0;
+  for (const span of spans.values()) {
+    if (span.min === null || span.max === null) continue;
+    const minMs = Date.parse(span.min);
+    const maxMs = Date.parse(span.max);
+    if (Number.isFinite(minMs) && Number.isFinite(maxMs) && maxMs > minMs) {
+      activeSeconds += (maxMs - minMs) / 1000;
+    }
+  }
+  return { sessions: spans.size, activeSeconds };
 }
 
 /** Histogram of the gap between consecutive turns of a session.
@@ -797,7 +829,7 @@ async function gapHistogram(db: D1Database, f: Filters): Promise<GapRow[]> {
       `WITH steps AS (
          SELECT (julianday(u.ts) - julianday(LAG(u.ts) OVER (PARTITION BY u.session_id ORDER BY u.turn_index))) * 86400
                   AS gap
-         FROM usage u JOIN sessions s ON s.session_id = u.session_id
+         ${usageFrom(f)}
          ${f.where}
        )
        SELECT CASE ${cases.join(' ')} END AS band, COUNT(*) AS turns
@@ -828,15 +860,16 @@ async function rhythm2d(db: D1Database, f: Filters, tzOffsetHours: number): Prom
   // strings and this one sits inside the SQL text, not a bind slot.
   const offset = Math.trunc(Math.min(14, Math.max(-14, Number.isFinite(tzOffsetHours) ? tzOffsetHours : 0)));
   const shift = `'${offset >= 0 ? '+' : '-'}${Math.abs(offset)} hours'`;
+  const where = f.where
+    ? `${f.where} AND u.ts IS NOT NULL AND strftime('%w', u.ts) IS NOT NULL`
+    : `WHERE u.ts IS NOT NULL AND strftime('%w', u.ts) IS NOT NULL`;
   const rows = await db
     .prepare(
       `SELECT CAST(strftime('%w', u.ts, ${shift}) AS INTEGER) AS dow,
               CAST(strftime('%H', u.ts, ${shift}) AS INTEGER) AS hour,
               COUNT(*) AS calls
-       FROM usage u JOIN sessions s ON s.session_id = u.session_id
-       ${f.where}
-       -- strftime returns NULL for an unparseable ts; those rows have no place on a clock.
-       AND u.ts IS NOT NULL AND strftime('%w', u.ts) IS NOT NULL
+       ${usageFrom(f)}
+       ${where}
        GROUP BY dow, hour`,
     )
     .bind(...f.binds)

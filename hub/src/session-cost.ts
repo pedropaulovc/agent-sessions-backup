@@ -143,8 +143,9 @@ export function subtreeCostOf(row: SubtreeCostRow): SubtreeCost {
 
 /** Subagent-inclusive cost for a bounded set of sessions — the page currently being rendered.
  *
- * Chunked on the same parameter budget as the refresh. A session id with no `sessions` row is
- * absent from the result rather than present as a zero. */
+ * Chunked on the same parameter budget as the refresh and issued in one D1 batch so multi-chunk
+ * pages (e.g. 100 rows = 90 + 10) still cost a single round trip. A session id with no `sessions`
+ * row is absent from the result rather than present as a zero. */
 export async function sessionSubtreeCosts(
   db: D1Database,
   sessionIds: readonly string[],
@@ -152,16 +153,52 @@ export async function sessionSubtreeCosts(
   const ids = [...new Set(sessionIds)];
   const costs = new Map<string, SubtreeCost>();
   if (!ids.length) return costs;
+  const statements: D1PreparedStatement[] = [];
   for (let i = 0; i < ids.length; i += REFRESH_CHUNK) {
     const chunk = ids.slice(i, i + REFRESH_CHUNK);
     const roots = `SELECT session_id FROM sessions WHERE session_id IN (${chunk.map((_, j) => `?${j + 1}`).join(', ')})`;
-    const rows = await db
-      .prepare(`WITH RECURSIVE ${subtreeCostCte(roots)} SELECT * FROM session_subtree_cost`)
-      .bind(...chunk)
-      .all<SubtreeCostRow>();
-    for (const row of rows.results ?? []) costs.set(row.session_id, subtreeCostOf(row));
+    statements.push(
+      db.prepare(`WITH RECURSIVE ${subtreeCostCte(roots)} SELECT * FROM session_subtree_cost`).bind(...chunk),
+    );
+  }
+  const results = statements.length === 1
+    ? [await statements[0]!.all<SubtreeCostRow>()]
+    : await db.batch<SubtreeCostRow>(statements);
+  for (const res of results) {
+    for (const row of res.results ?? []) costs.set(row.session_id, subtreeCostOf(row));
   }
   return costs;
+}
+
+/**
+ * Fast covering-index child-cost CTE: walks ONLY sessions with `parent_session_id IS NOT NULL`
+ * via `sessions_parent_cost` instead of seeding every childless root into a recursive CTE.
+ * Exposes `child_cost_sums(session_id, usd)` holding each parent's summed descendant `cost_usd`
+ * (excluding itself, cycle-safe via UNION + `node != root`). Callers combine with a session's own
+ * `cost_usd` via `effectiveSubtreeUsdSql(sessionAlias, childAlias)`.
+ */
+export function childCostSumsCte(): string {
+  return `child_cost_tree(root, node, usd) AS (
+            SELECT s.parent_session_id, s.session_id, s.cost_usd
+              FROM sessions s INDEXED BY sessions_parent_cost
+             WHERE s.parent_session_id IS NOT NULL
+            UNION
+            SELECT t.root, s.session_id, s.cost_usd
+              FROM sessions s INDEXED BY sessions_parent_cost
+              JOIN child_cost_tree t ON s.parent_session_id = t.node
+          ),
+          child_cost_sums AS (
+            SELECT root AS session_id, SUM(usd) AS usd
+              FROM child_cost_tree
+             WHERE node != root
+             GROUP BY root
+          )`;
+}
+
+/** Exact subtree `usd` combining a session's own `cost_usd` with `child_cost_sums.usd`, preserving
+ * NULL when neither carries a stored cost. */
+export function effectiveSubtreeUsdSql(sessionAlias: string, childAlias: string): string {
+  return `(CASE WHEN ${sessionAlias}.cost_usd IS NULL AND ${childAlias}.usd IS NULL THEN NULL ELSE COALESCE(${sessionAlias}.cost_usd, 0) + COALESCE(${childAlias}.usd, 0) END)`;
 }
 
 /** What a rendered cached share is a share OF, as a DISPLAY state rather than a stored value.
@@ -211,13 +248,11 @@ export interface ModelCost {
   cacheHitRate: number | null;
 }
 
-interface ModelCostRow {
+export interface ModelCostRow {
   model: string | null;
-  /** 1 for the rendered session's own rows, 0 for its subagents'. */
-  is_own: number;
+  session_id: string;
   /** The convention this group's counters were recorded under; NULL when none applies. */
   cache_basis: CacheBasis | null;
-  sessions: number;
   calls: number;
   priced_calls: number;
   stale_breakdown_calls: number;
@@ -237,9 +272,11 @@ interface ModelCostRow {
 }
 
 /** A model's running totals across the scopes and conventions SQL returns for it. */
-interface ModelAcc extends Omit<ModelCost, 'model' | 'basis' | 'cacheHitRate'> {
+interface ModelAcc extends Omit<ModelCost, 'model' | 'basis' | 'cacheHitRate' | 'sessions'> {
   /** Raw `usage.model`, NULL included, so the display label is never the map key. */
   key: string | null;
+  /** Distinct sessions in the subtree that reported this model. */
+  sessionIds: Set<string>;
   /** The cached share's two halves, each already folded under its own group's convention. */
   cached: number;
   prompt: number;
@@ -247,42 +284,28 @@ interface ModelAcc extends Omit<ModelCost, 'model' | 'basis' | 'cacheHitRate'> {
   bases: Set<CacheBasis | null>;
 }
 
-/** Per-model cost and token breakdown for a session and its subagents, ranked by known cost then
- * by activity.
+/**
+ * Prepared statement for `sessionModelCosts` so callers like `viewer/session.ts` can place it
+ * inside a larger `db.batch()` round trip.
  *
- * Grouped by model, by scope (own rows vs subagents'), and by cache-accounting convention. The
- * rate epoch and token-shape dimensions `usage-agg.ts` defines exist so a group can be PRICED as
- * one call; these rows sum costs that were already priced per row at write time, so `SUM` is
- * exact over any grouping and the fan-out buys nothing. The scope split is not for pricing either
- * — it is what lets the page still report the parent's own spend under rows that now include its
- * subagents'.
- *
- * `u.cache_basis` IS in the GROUP BY for a different reason: it is what makes each group's cache
- * arithmetic valid. `USAGE_TOKEN_SUMS` applies two nonlinear per-row clamps —
- * `billable_cache_read_tokens` is `SUM(MIN(cache_read, input))` — and one model's rows can carry
- * both conventions (an OMP sidecar and a Codex session recording the same model). Summing those
- * rows together would fold a clamped subset numerator into a disjoint denominator, which is the
- * whole class of error this column was added to end.
+ * CRITICAL QUERY PLAN: `subtree_nodes` is materialized and `CROSS JOIN usage u INDEXED BY
+ * usage_session` forces SQLite to drive from the small subtree (1–50 sessions) via index seeks on
+ * `usage_session`. Without `CROSS JOIN ... INDEXED BY usage_session`, SQLite's planner chooses
+ * `SCAN u USING INDEX usage_model` to satisfy `GROUP BY u.model`, scanning all ~2M rows of `usage`
+ * per page load (measured in prod: 26.9s / 3.85M rows read, tripping D1's 10s overload protection).
+ * Grouping by `(u.model, u.session_id, u.cache_basis)` also eliminates the second scan that the
+ * old `model_sessions` CTE performed to count distinct sessions per model.
  */
-export async function sessionModelCosts(db: D1Database, sessionId: string): Promise<ModelCost[]> {
-  const rows = await db
+export function sessionModelCostsStatement(db: D1Database, sessionId: string): D1PreparedStatement {
+  return db
     .prepare(
       `WITH RECURSIVE ${subtreeMembersCte('SELECT ?1 AS session_id')},
-            model_sessions AS (
-              SELECT u.model AS model, COUNT(DISTINCT u.session_id) AS sessions
-                FROM usage u
-                JOIN session_cost_tree t ON t.node = u.session_id
-               GROUP BY u.model
+            subtree_nodes AS MATERIALIZED (
+              SELECT node AS session_id FROM session_cost_tree
             )
        SELECT u.model AS model,
-              (u.session_id = ?1) AS is_own,
+              u.session_id AS session_id,
               u.cache_basis AS cache_basis,
-              -- Counted per MODEL, outside the group key, and therefore constant across a model's
-              -- groups (MAX picks that one value). Adding up per-group distinct counts was exact
-              -- while the scope flag was the only extra dimension, because it is a function of
-              -- session_id and the groups' session sets were therefore disjoint. The accounting
-              -- convention is not: one session holding rows of both would be counted twice.
-              MAX(ms.sessions) AS sessions,
               COUNT(u.usd) AS priced_calls,
               SUM(u.usd) AS usd,
               SUM(u.usd_input) AS usd_input,
@@ -293,19 +316,20 @@ export async function sessionModelCosts(db: D1Database, sessionId: string): Prom
               SUM(CASE WHEN u.usd IS NOT NULL AND u.usd_input IS NULL THEN 1 ELSE 0 END)
                 AS stale_breakdown_calls,
               ${USAGE_TOKEN_SUMS}
-         FROM usage u
-         JOIN session_cost_tree t ON t.node = u.session_id
-         JOIN model_sessions ms ON ms.model IS u.model
-        GROUP BY u.model, is_own, u.cache_basis`,
+         FROM subtree_nodes t
+         CROSS JOIN usage u INDEXED BY usage_session ON u.session_id = t.session_id
+        GROUP BY u.model, u.session_id, u.cache_basis`,
     )
-    .bind(sessionId)
-    .all<ModelCostRow>();
-  const groups = rows.results ?? [];
+    .bind(sessionId);
+}
+
+/** Fold raw rows from `sessionModelCostsStatement` into ranked `ModelCost` entries. */
+export function foldModelCostRows(groups: readonly ModelCostRow[], sessionId: string): ModelCost[] {
   if (!groups.length) return [];
 
-  // Up to six groups per model — two scopes by three conventions, NULL included — folded here
-  // rather than in SQL because merging them has to keep null meaning "no stored figure in this
-  // group" instead of collapsing it to zero dollars.
+  // Folded in JS rather than SQL so merging keeps null meaning "no stored figure in this group"
+  // instead of collapsing it to zero dollars, and distinct sessions per model stay exact across
+  // cache_basis splits without a second usage scan.
   const accs = new Map<string | null, ModelAcc>();
   for (const r of groups) {
     const acc = accs.get(r.model) ?? newModelAcc(r.model);
@@ -314,11 +338,11 @@ export async function sessionModelCosts(db: D1Database, sessionId: string): Prom
     acc.staleBreakdownCalls += Number(r.stale_breakdown_calls);
     acc.usd = addUsd(acc.usd, r.usd === null ? null : Number(r.usd));
     acc.byClass = addByClass(acc.byClass, r);
-    acc.sessions = Number(r.sessions); // Per model, not per group: assigned, deliberately not summed.
+    acc.sessionIds.add(r.session_id);
     acc.bases.add(r.cache_basis);
     addCacheShare(acc, r);
     addTokens(acc.tokens, r);
-    if (r.is_own) {
+    if (r.session_id === sessionId) {
       acc.own = acc.own ?? { calls: 0, tokens: zeroTokens() };
       acc.own.calls += Number(r.calls);
       addTokens(acc.own.tokens, r);
@@ -327,9 +351,10 @@ export async function sessionModelCosts(db: D1Database, sessionId: string): Prom
   }
 
   return [...accs.values()]
-    .map(({ key, cached, prompt, bases, ...acc }) => ({
+    .map(({ key, sessionIds, cached, prompt, bases, ...acc }) => ({
       ...acc,
       model: key ?? UNKNOWN_MODEL_LABEL,
+      sessions: sessionIds.size,
       basis: resolveBasis(bases),
       // A positive denominator is the only condition left: the convention comes from the rows
       // themselves rather than from a price snapshot, so a model with no price row at all still
@@ -338,6 +363,13 @@ export async function sessionModelCosts(db: D1Database, sessionId: string): Prom
       cacheHitRate: prompt > 0 ? cached / prompt : null,
     }))
     .sort((a, b) => (b.usd ?? -1) - (a.usd ?? -1) || b.calls - a.calls || a.model.localeCompare(b.model));
+}
+
+/** Per-model cost and token breakdown for a session and its subagents, ranked by known cost then
+ * by activity. */
+export async function sessionModelCosts(db: D1Database, sessionId: string): Promise<ModelCost[]> {
+  const rows = await sessionModelCostsStatement(db, sessionId).all<ModelCostRow>();
+  return foldModelCostRows(rows.results ?? [], sessionId);
 }
 
 function zeroTokens(): ModelTokens {
@@ -353,7 +385,7 @@ function newModelAcc(key: string | null): ModelAcc {
     usd: null,
     byClass: null,
     tokens: zeroTokens(),
-    sessions: 0,
+    sessionIds: new Set(),
     own: null,
     cached: 0,
     prompt: 0,

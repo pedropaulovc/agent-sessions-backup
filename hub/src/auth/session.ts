@@ -24,7 +24,8 @@ const SIGNATURE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const ENVELOPE_KEYS = ['claims', 'signature', 'version'];
 const CLAIM_KEYS = ['audience', 'environment', 'expiresAt', 'issuedAt', 'issuer', 'sessionId', 'user'];
 const TEXT_ENCODER = new TextEncoder();
-const SIGNING_KEY_CACHE = new Map<string, Promise<CryptoKey>>();
+// Cache resolved CryptoKeys only — never in-flight Promises (cross-request Promise resolution -> Error 1101).
+const SIGNING_KEY_CACHE = new Map<string, CryptoKey>();
 
 export interface Session {
  user: string;
@@ -226,14 +227,9 @@ async function signingKey(secret: string | undefined): Promise<CryptoKey | null>
   return null;
  }
  if (bytes.byteLength !== 32) return null;
- const pending = crypto.subtle
-  .importKey('raw', bytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify'])
-  .catch((error) => {
-   SIGNING_KEY_CACHE.delete(secret);
-   throw error;
-  });
- SIGNING_KEY_CACHE.set(secret, pending);
- return pending;
+ const key = await crypto.subtle.importKey('raw', bytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+ SIGNING_KEY_CACHE.set(secret, key);
+ return key;
 }
 
 function encodeBase64Url(value: ArrayBuffer | Uint8Array): string {

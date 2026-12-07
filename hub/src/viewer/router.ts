@@ -2,7 +2,7 @@ import { originOk, readSession } from '../auth/session';
 import { webauthnRoute } from '../auth/webauthn';
 import { readGrantBrowserRoute } from '../auth/read-grants';
 import { previewBearerTokenOk, previewHumanIdentity, PREVIEW_SESSION_COOKIE } from '../auth/identity';
-import { indexDbFor } from '../index-shards';
+import { assertShardLayoutFor } from '../index-shards';
 import { syncSessionCatalog } from '../session-catalog';
 import { assetEndpoint } from './assets';
 import { blobEndpoint } from './blob';
@@ -172,7 +172,8 @@ async function handlePost(request: Request, url: URL, env: Env): Promise<Respons
   ) {
     return new Response('stale transcript', { status: 409 });
   }
-  const present = await indexDbFor(env, sessionId).prepare(
+  const shardDb = await assertShardLayoutFor(env, sessionId);
+  const present = await shardDb.prepare(
     `SELECT 1 AS present FROM blocks
      WHERE session_id = ?1 AND file_id = ?2 AND turn_index = ?3 AND btype != 'compaction'
      LIMIT 1`,

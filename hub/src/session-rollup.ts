@@ -1,5 +1,5 @@
 import { UNKNOWN_MODEL_LABEL } from './usage-agg';
-import { indexDbFor } from './index-shards';
+import { assertShardLayoutFor } from './index-shards';
 
 /** Work and pacing bounds for one pass. The scheduled pass always runs DEFAULT_ROLLUP_LIMITS; an
  * admin manual job may override them within validated ranges (POST /api/v1/admin/session-rollup). */
@@ -202,7 +202,7 @@ async function rollupPage(
     let stageStarted = Date.now();
     // Window the exact tuple page on its shard. Carry full comparable identities only once per
     // page; repeated blocks refer to that representative rather than copying large tool arguments.
-    const blocks: SourceBlock[] = checkpoint.finishing ? [] : (await indexDbFor(env, checkpoint.session_id)
+    const blocks: SourceBlock[] = checkpoint.finishing ? [] : (await (await assertShardLayoutFor(env, checkpoint.session_id))
       .prepare(`WITH page AS MATERIALIZED (
         SELECT b.id, b.turn_index, b.block_index, b.role, b.btype,
           b.tool_name, b.text, b.truncated, b.on_main_path, b.byte_len, b.ts

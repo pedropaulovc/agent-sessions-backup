@@ -6,10 +6,51 @@ import { DAILY_CRON, WATCHDOG_CRON } from './cron/schedule';
 import { runScheduledSessionRollup } from './cron/session-rollup';
 import { runWatchdog } from './cron/watchdog';
 import { consumeParseBatch } from './ingest/consumer';
-import { assertIndexLayout } from './index-shards';
+import { detect } from './ingest/detect';
+import { indexDbs } from './index-shards';
 import { route } from './router';
 import { consumeSessionRollup } from './session-rollup-jobs';
 import { drainIndexCatalog } from './session-catalog';
+
+/** True only for mutating HTTP routes that can write to `sessions` or `starred_turns` (the two
+ * tables whose triggers append to `session_catalog_outbox`). Skipping catalog reconciliation on
+ * heartbeats, non-session file uploads, auth ceremonies, and multipart parts avoids tens of
+ * thousands of no-op D1 reads per week. */
+function mayMutateSessionCatalog(method: string, url: URL): boolean {
+  if (method === 'GET' || method === 'HEAD') return false;
+  const path = url.pathname;
+  if (
+    path === '/api/v1/heartbeat' ||
+    path === '/api/v1/files/check' ||
+    path === '/omp-qa' ||
+    path === '/api/v1/certs/renew' ||
+    path === '/api/v1/admin/machines' ||
+    path.startsWith('/api/v1/admin/cloudflare-oauth') ||
+    path.startsWith('/login') ||
+    path === '/logout' ||
+    path.startsWith('/grant') ||
+    path.startsWith('/oauth/')
+  ) {
+    return false;
+  }
+  const fileMatch = path.match(/^\/api\/v1\/files\/([^/]+)\/([^/]+)\/(.+)$/);
+  if (fileMatch) {
+    const params = url.searchParams;
+    // Multipart open/part/abort never touch `sessions`; only complete (`POST ?uploadId`) and plain `PUT` do.
+    if (params.has('uploads')) return false;
+    if (params.has('uploadId') && method !== 'POST') return false;
+    let relpath: string;
+    try {
+      relpath = decodeURIComponent(fileMatch[3]!);
+    } catch {
+      return false;
+    }
+    const det = detect(fileMatch[2]!, relpath, fileMatch[1]!);
+    // Known non-session files (e.g. agent output/step artifacts) never touch `sessions`.
+    if (det.kind === 'other') return false;
+  }
+  return true;
+}
 
 /** One bounded catalog drain, re-queueing itself while entries remain. Throws on failure; the
  * daily chain runs it directly so a failed drain is a failed step. */
@@ -57,13 +98,15 @@ async function runDailyD1Maintenance(env: Env): Promise<void> {
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const path = new URL(request.url).pathname;
-    if (path === '/healthz' || env.INDEX_MODE === 'maintenance') return route(request, env, ctx);
-    await assertIndexLayout(env);
+    const url = new URL(request.url);
+    if (url.pathname === '/healthz' || env.INDEX_MODE === 'maintenance') return route(request, env, ctx);
+    // Validate shard bindings synchronously (fail closed on misconfiguration) without blocking
+    // cold starts on 16 cross-region D1 round trips; individual shards verify lazily on first use.
+    indexDbs(env);
     try {
       return await route(request, env, ctx);
     } finally {
-      if (request.method !== 'GET' && request.method !== 'HEAD') ctx.waitUntil(reconcileCatalog(env));
+      if (mayMutateSessionCatalog(request.method, url)) ctx.waitUntil(reconcileCatalog(env));
     }
   },
 
@@ -72,7 +115,7 @@ export default {
       for (const message of batch.messages) message.retry({ delaySeconds: 60 });
       return;
     }
-    await assertIndexLayout(env);
+    indexDbs(env);
     const catalog = batch.messages.find((message) => 'kind' in message.body && message.body.kind === 'index-catalog');
     if (catalog) {
       for (const message of batch.messages) {
@@ -113,7 +156,7 @@ export default {
 
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     if (env.INDEX_MODE === 'maintenance') return;
-    await assertIndexLayout(env);
+    indexDbs(env);
     // WATCHDOG_CRON = observability watchdog (per-machine heartbeat-age gauge + D1 size).
     // DAILY_CRON = the R2 staging sweep alongside the sequential D1 maintenance chain.
     if (controller.cron === WATCHDOG_CRON) {

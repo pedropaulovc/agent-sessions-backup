@@ -10,7 +10,7 @@ import { deriveProjectName } from '../project-name';
 import { refreshSessionCostStatement } from '../session-cost';
 import { computeFirstInteractionTitle, type TitleBlock } from '../session-title';
 import { turnFallbackKeyOf, turnKeyOf } from '../turn-key';
-import { assertIndexLayout, claimIndexWrite, indexDbFor, indexWriteFence, IndexWriteSupersededError, reserveBlockIds } from '../index-shards';
+import { assertShardLayoutFor, claimIndexWrite, indexDbs, indexWriteFence, IndexWriteSupersededError, reserveBlockIds } from '../index-shards';
 import { sessionCatalogSyncSubrequests, syncSessionCatalog } from '../session-catalog';
 
 interface FileRow {
@@ -105,6 +105,7 @@ const TRANSIENT_D1_ERROR_SUBSTRINGS = [
   'storage caused object to be reset',
   'reset because its code was updated',
   'Cannot resolve Durable Object',
+  'D1 DB is overloaded',
 ];
 function isTransientD1Error(e: unknown): boolean {
   // Qualify by the D1_ERROR origin BEFORE the phrase match: these phrases are only transient when D1
@@ -119,7 +120,7 @@ function isTransientD1Error(e: unknown): boolean {
 }
 
 export async function consumeParseBatch(batch: Pick<MessageBatch<ParseMessage>, 'messages'>, env: Env): Promise<void> {
-  await assertIndexLayout(env);
+  indexDbs(env);
   // worker.queue never enters this function after debug work in the same invocation: mixed
   // deliveries are freshly re-enqueued there, so this budget starts at zero only for parse-only work.
   // The ~1000-per-invocation D1 cap is shared across the WHOLE batch (wrangler max_batch_size:5), so we
@@ -2024,7 +2025,7 @@ async function clearSessionDerived(
   written: WrittenSessions,
 ): Promise<number> {
   const db = env.DB;
-  const indexDb = indexDbFor(env, sessionId);
+  const indexDb = await assertShardLayoutFor(env, sessionId);
   const generation = crypto.randomUUID();
   written.set(sessionId, generation);
   const sourceGuard = 'canonical_file_id = ?2 AND EXISTS (SELECT 1 FROM files WHERE id = ?2 AND content_hash = ?3)';
@@ -2099,7 +2100,7 @@ async function writeSession(
   retention: 'prefix' | 'off' = 'prefix',
 ): Promise<number> {
   const db = env.DB;
-  const indexDb = indexDbFor(env, s.id);
+  const indexDb = await assertShardLayoutFor(env, s.id);
   // Main invalidation precedes every shard mutation. The generation guards usage/publication;
   // the captured main catalog version fences even an older in-flight shard writer.
   const rollupGeneration = crypto.randomUUID();
