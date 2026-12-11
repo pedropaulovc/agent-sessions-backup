@@ -295,6 +295,31 @@ export async function parseAntigravity(
   }
 }
 
+/**
+ * The workspace each conversation ran in, from the Antigravity CLI's machine-global `history.jsonl`
+ * (`{"display", "workspace", "conversationId", ...}` per prompt). Transcripts never record it, so this
+ * log is the only source of a top-level session's cwd. The latest line wins.
+ */
+export function antigravityHistoryWorkspaces(text: string): Map<string, string> {
+  const workspaces = new Map<string, string>();
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') continue;
+    let record: unknown;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isObj(record)) continue;
+    const conversationId = str(record.conversationId)?.toLowerCase();
+    const workspace = str(record.workspace);
+    if (!conversationId || !workspace) continue;
+    const cwd = workspaceUriToPath(workspace);
+    if (cwd) workspaces.set(conversationId, cwd);
+  }
+  return workspaces;
+}
+
 /** Convert a `file://` workspace URI from Antigravity metadata into a local filesystem path. */
 export function workspaceUriToPath(uri: string): string | undefined {
   const trimmed = uri.trim();

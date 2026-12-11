@@ -2118,6 +2118,77 @@ describe('Antigravity CLI (agy) and Antigravity App end-to-end ingest', () => {
     expect(detailHtml).toContain('Generated appneedle image.');
   });
 });
+
+describe('Antigravity CLI history.jsonl workspace → session cwd/project', () => {
+  const MACHINE = 'agy-history-host';
+  // Indexed before history.jsonl names its workspace: the history parse must fill it in.
+  const EARLY_ID = '5f0c2a1e-7d4b-4c3e-9a8f-1b2c3d4e5f60';
+  // Indexed after history.jsonl: the transcript parse must look the workspace up itself.
+  const LATE_ID = '6a1d3b2f-8e5c-4d4f-8b9a-2c3d4e5f6071';
+  const RELPATH = (id: string) => `brain/${id}/.system_generated/logs/transcript_full.jsonl`;
+  const transcript = (prompts: string[]) =>
+    prompts
+      .map((prompt, i) =>
+        JSON.stringify({
+          step_index: i,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: `2026-12-10T04:${String(20 + i).padStart(2, '0')}:00Z`,
+          content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`,
+        }),
+      )
+      .join('\n');
+  const HISTORY = [
+    { display: '/model', workspace: 'C:\\src', type: 'slash_command' },
+    { display: 'early histneedle prompt', workspace: 'C:\\src\\old-checkout', conversationId: EARLY_ID },
+    { display: 'early histneedle follow-up', workspace: 'C:\\src\\harmonic-analyzer', conversationId: EARLY_ID.toUpperCase() },
+    { display: 'late histneedle prompt', workspace: 'file:///C:/src/harmonic-analyzer', conversationId: LATE_ID },
+  ]
+    .map((line) => JSON.stringify(line))
+    .join('\n');
+
+  const sessionRow = (id: string) =>
+    testEnv.DB.prepare('SELECT cwd, project_name, index_state FROM sessions WHERE session_id = ?1')
+      .bind(id)
+      .first<{ cwd: string | null; project_name: string | null; index_state: string }>();
+
+  it('fills the workspace from history.jsonl whichever side is indexed first', async () => {
+    expect((await putFile(MACHINE, 'agy', RELPATH(EARLY_ID), transcript(['early histneedle prompt']))).status).toBe(201);
+    await drainQueue();
+    expect(await sessionRow(EARLY_ID)).toMatchObject({ cwd: null, project_name: null, index_state: 'ready' });
+
+    expect((await putFile(MACHINE, 'agy', 'history.jsonl', HISTORY)).status).toBe(201);
+    await drainQueue();
+    expect(await sessionRow(EARLY_ID)).toEqual({
+      cwd: 'C:\\src\\harmonic-analyzer',
+      project_name: 'harmonic-analyzer',
+      index_state: 'ready',
+    });
+
+    expect((await putFile(MACHINE, 'agy', RELPATH(LATE_ID), transcript(['late histneedle prompt']))).status).toBe(201);
+    await drainQueue();
+    expect(await sessionRow(LATE_ID)).toEqual({
+      cwd: 'C:/src/harmonic-analyzer',
+      project_name: 'harmonic-analyzer',
+      index_state: 'ready',
+    });
+
+    // A grown transcript re-parses with no cwd of its own; it must not wipe the history workspace.
+    const grown = transcript(['early histneedle prompt', 'early histneedle follow-up']);
+    expect((await putFile(MACHINE, 'agy', RELPATH(EARLY_ID), grown)).status).toBe(201);
+    await drainQueue();
+    expect(await sessionRow(EARLY_ID)).toMatchObject({ cwd: 'C:\\src\\harmonic-analyzer', project_name: 'harmonic-analyzer' });
+
+    // The project facet reads the shard catalog replicas, so this proves the catalog synced too.
+    const search = await SELF.fetch(`${API}/api/v1/search?q=histneedle&project=harmonic-analyzer`, {
+      headers: { 'x-dev-machine': MACHINE },
+    });
+    expect(search.status).toBe(200);
+    const hits = ((await search.json()) as { hits: Array<{ session_id: string }> }).hits;
+    expect(new Set(hits.map((hit) => hit.session_id))).toEqual(new Set([EARLY_ID, LATE_ID]));
+  });
+});
 });
 
 /** The pricing reset on re-parse, exercised through the REAL ingest path.

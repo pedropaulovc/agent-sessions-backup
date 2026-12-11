@@ -2,7 +2,7 @@ import { cacheBasisForHarness, type CacheBasis } from '../cache-basis';
 import { detect } from './detect';
 import type { NormalizedSession } from './normalize';
 import { SINGLE_SESSION_HARNESSES, parseObject } from './parse';
-import { workspaceUriToPath } from './parsers/antigravity';
+import { antigravityHistoryWorkspaces, workspaceUriToPath } from './parsers/antigravity';
 import { parseExportArchive } from './parsers/export-inbox';
 import { isFreshReservation, markPendingAndEnqueue, reservationCutoffIso } from '../queue';
 import { priceUsage, PRICING_WRITE_BATCH } from '../pricing-pass';
@@ -576,6 +576,10 @@ async function parseOne(job: ParseMessage, env: Env, attempt: ParseAttempt, budg
     );
     if (meta?.cwd) parsed.cwd = meta.cwd;
   }
+  if ((det.harness === 'agy' || det.harness === 'antigravity') && !parsed.cwd) {
+    const cwd = await readAntigravityHistoryWorkspace(file.machine_id, file.store, det.sessionId, env);
+    if (cwd) parsed.cwd = cwd;
+  }
 
   // The parse queue runs with max_concurrency: 1 (wrangler.jsonc), so there's no other consumer
   // executing concurrently — this recheck is no longer closing a live concurrent-writer race.
@@ -632,6 +636,9 @@ async function parseOne(job: ParseMessage, env: Env, attempt: ParseAttempt, budg
     .bind(det.sessionId, file.id, written.get(det.sessionId), file.content_hash)
     .run();
   const catalogSpent = await syncCommittedCatalog(env, [det.sessionId], Math.max(0, budget - 11 - wrote));
+  const workspaceSpent = det.kind === 'prompt-log' && (file.store === 'agy' || file.store === 'antigravity')
+    ? await applyAntigravityHistoryWorkspaces(file, env, Math.max(0, budget - 11 - wrote - catalogSpent))
+    : 0;
 
   console.log(
     JSON.stringify({
@@ -645,7 +652,7 @@ async function parseOne(job: ParseMessage, env: Env, attempt: ParseAttempt, budg
       skipped: parsed.stats.skippedLineTypes,
     }),
   );
-  return 11 + wrote + catalogSpent;
+  return 11 + wrote + catalogSpent + workspaceSpent;
 }
 
 /**
@@ -1853,6 +1860,59 @@ async function readAntigravitySubagentMeta(
   } catch {
     return null;
   }
+}
+
+/** The workspace `history.jsonl` on the same machine and store records for this conversation. */
+async function readAntigravityHistoryWorkspace(
+  machineId: string,
+  store: string,
+  sessionId: string,
+  env: Env,
+): Promise<string | undefined> {
+  const obj = await env.RAW.get(`raw/${machineId}/${store}/history.jsonl`);
+  if (!obj) return undefined;
+  return antigravityHistoryWorkspaces(await obj.text()).get(sessionId);
+}
+
+// Entries per UPDATE: keeps the JSON parameter far below D1's 2 MB value cap.
+const HISTORY_WORKSPACE_CHUNK = 500;
+
+/**
+ * Fill cwd/project for this machine's sessions that `history.jsonl` places in a workspace. Covers
+ * sessions indexed before their history line was uploaded, and backfills existing sessions whenever
+ * the history file is (re)parsed. Never overwrites a cwd the transcript or subagent metadata supplied.
+ */
+async function applyAntigravityHistoryWorkspaces(file: FileRow, env: Env, budget: number): Promise<number> {
+  const obj = await env.RAW.get(file.r2_key);
+  if (!obj) return 1;
+  const workspaces = antigravityHistoryWorkspaces(await obj.text());
+  const entries = [...workspaces].map(([sessionId, cwd]) => [sessionId, cwd, deriveProjectName(cwd, null)]);
+  let spent = 1;
+  const filled: string[] = [];
+  for (let start = 0; start < entries.length; start += HISTORY_WORKSPACE_CHUNK) {
+    const rows = await env.DB.prepare(
+      `UPDATE sessions
+          SET cwd = json_extract(e.value, '$[1]'),
+              project_name = COALESCE(sessions.project_name, json_extract(e.value, '$[2]'))
+         FROM json_each(?1) e
+        WHERE sessions.session_id = json_extract(e.value, '$[0]')
+          AND sessions.machine_id = ?2 AND sessions.harness = ?3 AND sessions.cwd IS NULL
+        RETURNING session_id`,
+    )
+      .bind(JSON.stringify(entries.slice(start, start + HISTORY_WORKSPACE_CHUNK)), file.machine_id, file.store)
+      .all<{ session_id: string }>();
+    spent += 1;
+    filled.push(...rows.results.map((row) => row.session_id));
+  }
+  console.log(JSON.stringify({
+    event: 'parse.agy_history_workspaces',
+    file_id: file.id,
+    machine: file.machine_id,
+    store: file.store,
+    conversations: workspaces.size,
+    filled: filled.length,
+  }));
+  return spent + await syncCommittedCatalog(env, filled, Math.max(0, budget - spent));
 }
 
 /** Read the .meta.json sibling of a subagent transcript's r2_key (agent-X.jsonl -> agent-X.meta.json), if present. */
