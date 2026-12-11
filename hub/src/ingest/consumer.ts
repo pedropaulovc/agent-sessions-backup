@@ -2,7 +2,7 @@ import { cacheBasisForHarness, type CacheBasis } from '../cache-basis';
 import { detect } from './detect';
 import type { NormalizedSession } from './normalize';
 import { SINGLE_SESSION_HARNESSES, parseObject } from './parse';
-import { antigravityHistoryWorkspaces, workspaceUriToPath } from './parsers/antigravity';
+import { workspaceUriToPath } from './parsers/antigravity';
 import { parseExportArchive } from './parsers/export-inbox';
 import { isFreshReservation, markPendingAndEnqueue, reservationCutoffIso } from '../queue';
 import { priceUsage, PRICING_WRITE_BATCH } from '../pricing-pass';
@@ -508,6 +508,14 @@ async function parseOne(job: ParseMessage, env: Env, attempt: ParseAttempt, budg
   const parsed = await parseObject(det.harness, det.sessionId, obj);
   if (det.parentSessionId) parsed.parentSessionId = det.parentSessionId;
 
+  // An Antigravity history.jsonl names each conversation's workspace. Record it before this file can
+  // reach any terminal state, so a failure retries instead of stranding a 'parsed' file whose map
+  // never landed, and independently of whether the log yielded prompt turns.
+  const workspaceSpent = parsed.conversationWorkspaces && (file.store === 'agy' || file.store === 'antigravity')
+    ? await recordAntigravityWorkspaces(file, parsed.conversationWorkspaces, env, budget)
+    : 0;
+  budget -= workspaceSpent;
+
   if (parsed.turns.length === 0) {
     // Every line was malformed or an unsupported envelope shape — nothing indexable came out of
     // this parse. Marking it 'parsed' anyway would let it win canonical selection (by priority)
@@ -522,7 +530,7 @@ async function parseOne(job: ParseMessage, env: Env, attempt: ParseAttempt, budg
     // A re-upload can change this row's content_hash while this parse was reading the OLD R2
     // body. If the row no longer matches the hash this message was enqueued for, a fresher
     // message already re-enqueued the new content — leave everything else alone.
-    if (!updated) return 4;
+    if (!updated) return 4 + workspaceSpent;
 
     if (det.sessionId) {
       const session = await env.DB.prepare('SELECT canonical_file_id FROM sessions WHERE session_id = ?1')
@@ -556,7 +564,7 @@ async function parseOne(job: ParseMessage, env: Env, attempt: ParseAttempt, budg
         if (recovery) await markPendingAndEnqueue(recovery, 'recover', env, { force: true });
       }
     }
-    return 10 + cleanupSpent;
+    return 10 + cleanupSpent + workspaceSpent;
   }
 
   // The sibling .meta.json may have already been parsed (and found no sessions row yet,
@@ -576,9 +584,14 @@ async function parseOne(job: ParseMessage, env: Env, attempt: ParseAttempt, budg
     );
     if (meta?.cwd) parsed.cwd = meta.cwd;
   }
-  if ((det.harness === 'agy' || det.harness === 'antigravity') && !parsed.cwd) {
-    const cwd = await readAntigravityHistoryWorkspace(file.machine_id, file.store, det.sessionId, env);
-    if (cwd) parsed.cwd = cwd;
+  // Top-level Antigravity CLI transcripts never record their workspace; history.jsonl does.
+  if ((det.harness === 'agy' || det.harness === 'antigravity') && !parsed.cwd && !parsed.parentSessionId) {
+    const known = await env.DB.prepare(
+      'SELECT cwd FROM agy_workspaces WHERE machine_id = ?1 AND store = ?2 AND conversation_id = ?3',
+    )
+      .bind(file.machine_id, file.store, det.sessionId)
+      .first<{ cwd: string }>();
+    if (known) parsed.cwd = known.cwd;
   }
 
   // The parse queue runs with max_concurrency: 1 (wrangler.jsonc), so there's no other consumer
@@ -599,7 +612,7 @@ async function parseOne(job: ParseMessage, env: Env, attempt: ParseAttempt, budg
   const outranking = await chooseBestParsed(det.sessionId, file.id, env);
   if (outranking !== null) {
     await env.DB.prepare("UPDATE files SET parse_state = 'superseded' WHERE id = ?1").bind(file.id).run();
-    return 5;
+    return 5 + workspaceSpent;
   }
 
   // Recheck immediately before the index_state flip + writeSession: everything from R2.get()
@@ -611,7 +624,7 @@ async function parseOne(job: ParseMessage, env: Env, attempt: ParseAttempt, budg
     const recheck = await env.DB.prepare('SELECT content_hash FROM files WHERE id = ?1')
       .bind(file.id)
       .first<{ content_hash: string }>();
-    if (recheck?.content_hash !== job.content_hash) return 6;
+    if (recheck?.content_hash !== job.content_hash) return 6 + workspaceSpent;
   }
 
   const written = attempt.written;
@@ -622,7 +635,7 @@ async function parseOne(job: ParseMessage, env: Env, attempt: ParseAttempt, budg
   if (!updated) {
     await revertSlice(written, env);
     const catalogSpent = await syncCommittedCatalog(env, [det.sessionId], Math.max(0, budget - 11 - wrote));
-    return 8 + wrote + catalogSpent;
+    return 8 + wrote + catalogSpent + workspaceSpent;
   }
   // The recheck above already proved nothing PARSED outranks this file, so it's safe to claim the
   // supersede-others role unconditionally here (max_concurrency: 1 means nothing else could have
@@ -636,9 +649,6 @@ async function parseOne(job: ParseMessage, env: Env, attempt: ParseAttempt, budg
     .bind(det.sessionId, file.id, written.get(det.sessionId), file.content_hash)
     .run();
   const catalogSpent = await syncCommittedCatalog(env, [det.sessionId], Math.max(0, budget - 11 - wrote));
-  const workspaceSpent = det.kind === 'prompt-log' && (file.store === 'agy' || file.store === 'antigravity')
-    ? await applyAntigravityHistoryWorkspaces(file, env, Math.max(0, budget - 11 - wrote - catalogSpent))
-    : 0;
 
   console.log(
     JSON.stringify({
@@ -1862,57 +1872,76 @@ async function readAntigravitySubagentMeta(
   }
 }
 
-/** The workspace `history.jsonl` on the same machine and store records for this conversation. */
-async function readAntigravityHistoryWorkspace(
-  machineId: string,
-  store: string,
-  sessionId: string,
-  env: Env,
-): Promise<string | undefined> {
-  const obj = await env.RAW.get(`raw/${machineId}/${store}/history.jsonl`);
-  if (!obj) return undefined;
-  return antigravityHistoryWorkspaces(await obj.text()).get(sessionId);
+// UTF-8 bytes per JSON payload bound to one statement; D1 caps a single value at 2 MB.
+const WORKSPACE_PAYLOAD_BYTES = 1_000_000;
+const utf8 = new TextEncoder();
+
+/** Split items into JSON array strings of at most `maxBytes` UTF-8 bytes each (an oversized item goes alone). */
+function* jsonArrayPayloads(items: readonly unknown[], maxBytes: number): Generator<string> {
+  let chunk: string[] = [];
+  let bytes = 2;
+  for (const item of items) {
+    const json = JSON.stringify(item);
+    const size = utf8.encode(json).length + 1;
+    if (chunk.length > 0 && bytes + size > maxBytes) {
+      yield `[${chunk.join(',')}]`;
+      chunk = [];
+      bytes = 2;
+    }
+    chunk.push(json);
+    bytes += size;
+  }
+  if (chunk.length > 0) yield `[${chunk.join(',')}]`;
 }
 
-// Entries per UPDATE: keeps the JSON parameter far below D1's 2 MB value cap.
-const HISTORY_WORKSPACE_CHUNK = 500;
-
 /**
- * Fill cwd/project for this machine's sessions that `history.jsonl` places in a workspace. Covers
- * sessions indexed before their history line was uploaded, and backfills existing sessions whenever
- * the history file is (re)parsed. Never overwrites a cwd the transcript or subagent metadata supplied.
+ * Persist the workspace each conversation ran in (from an Antigravity CLI history.jsonl) and move
+ * this machine's top-level sessions to it. The table outlives the log, so a later transcript parse
+ * finds its workspace in one indexed read whatever the upload order, and a truncated history never
+ * forgets one. Only changed mappings and sessions are written; the latest workspace wins.
  */
-async function applyAntigravityHistoryWorkspaces(file: FileRow, env: Env, budget: number): Promise<number> {
-  const obj = await env.RAW.get(file.r2_key);
-  if (!obj) return 1;
-  const workspaces = antigravityHistoryWorkspaces(await obj.text());
-  const entries = [...workspaces].map(([sessionId, cwd]) => [sessionId, cwd, deriveProjectName(cwd, null)]);
-  let spent = 1;
-  const filled: string[] = [];
-  for (let start = 0; start < entries.length; start += HISTORY_WORKSPACE_CHUNK) {
-    const rows = await env.DB.prepare(
-      `UPDATE sessions
-          SET cwd = json_extract(e.value, '$[1]'),
-              project_name = COALESCE(sessions.project_name, json_extract(e.value, '$[2]'))
-         FROM json_each(?1) e
-        WHERE sessions.session_id = json_extract(e.value, '$[0]')
-          AND sessions.machine_id = ?2 AND sessions.harness = ?3 AND sessions.cwd IS NULL
-        RETURNING session_id`,
+async function recordAntigravityWorkspaces(
+  file: FileRow,
+  workspaces: ReadonlyMap<string, string>,
+  env: Env,
+  budget: number,
+): Promise<number> {
+  const entries = [...workspaces].map(([conversationId, cwd]) => [conversationId, cwd, deriveProjectName(cwd, null)]);
+  let spent = 0;
+  for (const payload of jsonArrayPayloads(entries, WORKSPACE_PAYLOAD_BYTES)) {
+    await env.DB.prepare(
+      `INSERT INTO agy_workspaces (machine_id, store, conversation_id, cwd, project_name)
+       SELECT ?1, ?2, json_extract(e.value, '$[0]'), json_extract(e.value, '$[1]'), json_extract(e.value, '$[2]')
+         FROM json_each(?3) e WHERE true
+       ON CONFLICT (machine_id, store, conversation_id) DO UPDATE SET
+         cwd = excluded.cwd, project_name = excluded.project_name
+       WHERE agy_workspaces.cwd IS NOT excluded.cwd`,
     )
-      .bind(JSON.stringify(entries.slice(start, start + HISTORY_WORKSPACE_CHUNK)), file.machine_id, file.store)
-      .all<{ session_id: string }>();
+      .bind(file.machine_id, file.store, payload)
+      .run();
     spent += 1;
-    filled.push(...rows.results.map((row) => row.session_id));
   }
+  const moved = await env.DB.prepare(
+    `UPDATE sessions SET cwd = w.cwd, project_name = w.project_name
+       FROM agy_workspaces w
+      WHERE w.machine_id = ?1 AND w.store = ?2 AND sessions.session_id = w.conversation_id
+        AND sessions.machine_id = ?1 AND sessions.harness = ?2 AND sessions.is_sidechain = 0
+        AND sessions.cwd IS NOT w.cwd
+      RETURNING session_id`,
+  )
+    .bind(file.machine_id, file.store)
+    .all<{ session_id: string }>();
+  spent += 1;
+  const sessionIds = moved.results.map((row) => row.session_id);
   console.log(JSON.stringify({
-    event: 'parse.agy_history_workspaces',
+    event: 'parse.agy_workspaces',
     file_id: file.id,
     machine: file.machine_id,
     store: file.store,
     conversations: workspaces.size,
-    filled: filled.length,
+    sessions_moved: sessionIds.length,
   }));
-  return spent + await syncCommittedCatalog(env, filled, Math.max(0, budget - spent));
+  return spent + await syncCommittedCatalog(env, sessionIds, Math.max(0, budget - spent));
 }
 
 /** Read the .meta.json sibling of a subagent transcript's r2_key (agent-X.jsonl -> agent-X.meta.json), if present. */
@@ -2510,8 +2539,12 @@ async function writeSession(
            WHERE ${mainWriteGuard(1, 26, 5, 27)}
            ON CONFLICT (session_id) DO UPDATE SET
              harness = excluded.harness, machine_id = excluded.machine_id, os = excluded.os,
-             canonical_file_id = excluded.canonical_file_id, cwd = excluded.cwd, repo_url = excluded.repo_url,
-             project_name = excluded.project_name,
+             -- A re-parse that carries no workspace of its own (Antigravity transcripts never do; their
+             -- cwd comes from history.jsonl or subagent metadata) keeps the one already recorded.
+             canonical_file_id = excluded.canonical_file_id, cwd = COALESCE(excluded.cwd, sessions.cwd),
+             repo_url = excluded.repo_url,
+             project_name = CASE WHEN excluded.cwd IS NULL AND excluded.repo_url IS NULL
+               THEN sessions.project_name ELSE excluded.project_name END,
              git_branch = excluded.git_branch, models = excluded.models, primary_model = excluded.primary_model,
              first_interaction_title = excluded.first_interaction_title,
              title = COALESCE(excluded.title, sessions.title), started_at = excluded.started_at, ended_at = excluded.ended_at,

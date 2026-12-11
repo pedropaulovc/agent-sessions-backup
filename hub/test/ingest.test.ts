@@ -2188,6 +2188,22 @@ describe('Antigravity CLI history.jsonl workspace → session cwd/project', () =
     const hits = ((await search.json()) as { hits: Array<{ session_id: string }> }).hits;
     expect(new Set(hits.map((hit) => hit.session_id))).toEqual(new Set([EARLY_ID, LATE_ID]));
   });
+
+  it('follows a workspace change and keeps workspaces a truncated history no longer lists', async () => {
+    const truncated = JSON.stringify({ display: 'late histneedle moved', workspace: 'C:\\src\\dechatter', conversationId: LATE_ID });
+    expect((await putFile(MACHINE, 'agy', 'history.jsonl', truncated)).status).toBe(201);
+    await drainQueue();
+    expect(await sessionRow(LATE_ID)).toMatchObject({ cwd: 'C:\\src\\dechatter', project_name: 'dechatter' });
+
+    const grown = transcript(['early histneedle prompt', 'early histneedle follow-up', 'early histneedle third']);
+    expect((await putFile(MACHINE, 'agy', RELPATH(EARLY_ID), grown)).status).toBe(201);
+    await drainQueue();
+    expect(await sessionRow(EARLY_ID)).toMatchObject({ cwd: 'C:\\src\\harmonic-analyzer', project_name: 'harmonic-analyzer' });
+
+    const detail = await SELF.fetch(`${API}/api/v1/sessions/${EARLY_ID}`, { headers: { 'x-dev-machine': MACHINE } });
+    expect(detail.status).toBe(200);
+    expect(JSON.stringify(await detail.json())).toContain('"cwd":"C:\\\\src\\\\harmonic-analyzer"');
+  });
 });
 });
 

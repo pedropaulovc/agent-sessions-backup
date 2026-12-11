@@ -1,6 +1,11 @@
 import type { JsonlLine } from '../jsonl';
 import { CAPS, cap, type NormalizedSession, type NormalizedTurn } from '../normalize';
 import { isoFromEpochMs } from './timestamps';
+import { workspaceUriToPath } from './antigravity';
+
+const CONVERSATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// Longer than any real path; bounds what one log line can push into a D1 payload.
+const MAX_WORKSPACE_CHARS = 4096;
 
 /**
  * Claude Code / Codex `history.jsonl` prompt-log parser.
@@ -40,6 +45,13 @@ export async function parsePromptLog(
     } catch {
       session.stats.parseErrorLines++;
       continue;
+    }
+    // Antigravity CLI tags each prompt with its conversation and workspace; later lines win.
+    const conversationId = str(o.conversationId)?.toLowerCase();
+    const workspace = str(o.workspace);
+    if (conversationId && CONVERSATION_ID_RE.test(conversationId) && workspace && workspace.length <= MAX_WORKSPACE_CHARS) {
+      const cwd = workspaceUriToPath(workspace);
+      if (cwd) (session.conversationWorkspaces ??= new Map()).set(conversationId, cwd);
     }
     const text = str(o.display) ?? str(o.prompt) ?? str(o.text) ?? str(o.command);
     if (!text) {
