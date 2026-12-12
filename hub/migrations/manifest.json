@@ -185,6 +185,11 @@
       "sequence": 37,
       "filename": "0037_perf_indexes.sql",
       "sha256": "5fd21d14ae274f6aec3875b1cd07c8299aa93f8236ad12e9f1f96d9f267026fb"
+    },
+    {
+      "sequence": 38,
+      "filename": "0038_agy_workspaces.sql",
+      "sha256": "edc1fe01bed6cf69b22c27c0f0327a663518f956f0775a34dea6965db727fdb5"
     }
   ]
 }

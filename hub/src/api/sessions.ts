@@ -29,11 +29,11 @@ export async function loadNormalized(
   archiveCache?: Map<string, ExportArchive>,
 ): Promise<NormalizedSession | null> {
   const file = await env.DB.prepare(
-    `SELECT f.store, f.relpath, f.r2_key, s.parent_tool_use_id FROM sessions s JOIN files f ON f.id = s.canonical_file_id
+    `SELECT f.store, f.relpath, f.r2_key, s.parent_tool_use_id, s.cwd FROM sessions s JOIN files f ON f.id = s.canonical_file_id
      WHERE s.session_id = ?1`,
   )
     .bind(sessionId)
-    .first<{ store: string; relpath: string; r2_key: string; parent_tool_use_id: string | null }>();
+    .first<{ store: string; relpath: string; r2_key: string; parent_tool_use_id: string | null; cwd: string | null }>();
   if (!file) return null;
   const det = detect(file.store, file.relpath);
   if (det.kind === 'export-archive') {
@@ -61,6 +61,10 @@ export async function loadNormalized(
   // itself doesn't carry its own tool_use_id. Without this, /api/v1/sessions/{subagent} and
   // bulk NDJSON silently omit it even after the consumer successfully linked it.
   if (file.parent_tool_use_id) parsed.parentToolUseId = file.parent_tool_use_id;
+  // Same for a workspace the consumer took from history.jsonl or subagent metadata.
+  if (!parsed.cwd && file.cwd) parsed.cwd = file.cwd;
+  // Ingest-only: the consumer records it; the API shape never carried it.
+  delete parsed.conversationWorkspaces;
   return parsed;
 }
 

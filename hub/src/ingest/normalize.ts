@@ -180,6 +180,9 @@ export interface NormalizedSession {
   isSidechain: boolean;
   harnessVersion?: string;
   turns: NormalizedTurn[];
+  /** Prompt logs that tag prompts with a conversation (Antigravity CLI history.jsonl): the latest
+   * workspace path per lower-case conversation id. Transcripts never record it themselves. */
+  conversationWorkspaces?: Map<string, string>;
   /** Line-level accounting for parse quality gates. */
   stats: { lines: number; parseErrorLines: number; skippedLineTypes: Record<string, number> };
 }
