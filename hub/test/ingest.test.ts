@@ -2202,7 +2202,7 @@ describe('Antigravity CLI history.jsonl workspace → session cwd/project', () =
 
     const detail = await SELF.fetch(`${API}/api/v1/sessions/${EARLY_ID}`, { headers: { 'x-dev-machine': MACHINE } });
     expect(detail.status).toBe(200);
-    expect(JSON.stringify(await detail.json())).toContain('"cwd":"C:\\\\src\\\\harmonic-analyzer"');
+    expect(((await detail.json()) as { session: { cwd?: string } }).session.cwd).toBe('C:\\src\\harmonic-analyzer');
   });
 });
 });

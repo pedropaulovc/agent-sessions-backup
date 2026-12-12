@@ -511,9 +511,12 @@ async function parseOne(job: ParseMessage, env: Env, attempt: ParseAttempt, budg
   // An Antigravity history.jsonl names each conversation's workspace. Record it before this file can
   // reach any terminal state, so a failure retries instead of stranding a 'parsed' file whose map
   // never landed, and independently of whether the log yielded prompt turns.
-  const workspaceSpent = parsed.conversationWorkspaces && (file.store === 'agy' || file.store === 'antigravity')
-    ? await recordAntigravityWorkspaces(file, parsed.conversationWorkspaces, env, budget)
-    : 0;
+  // Sessions it moves reach the shard catalogs through the final sync below or, on an early return,
+  // through the durable outbox the queue handler reconciles after every batch.
+  const workspaces = parsed.conversationWorkspaces && (file.store === 'agy' || file.store === 'antigravity')
+    ? await recordAntigravityWorkspaces(file, parsed.conversationWorkspaces, env)
+    : { spent: 0, movedSessionIds: [] };
+  const workspaceSpent = workspaces.spent;
   budget -= workspaceSpent;
 
   if (parsed.turns.length === 0) {
@@ -648,7 +651,11 @@ async function parseOne(job: ParseMessage, env: Env, attempt: ParseAttempt, budg
       AND EXISTS (SELECT 1 FROM sessions WHERE session_id = ?1 AND canonical_file_id = ?2 AND index_state = 'ready')`)
     .bind(det.sessionId, file.id, written.get(det.sessionId), file.content_hash)
     .run();
-  const catalogSpent = await syncCommittedCatalog(env, [det.sessionId], Math.max(0, budget - 11 - wrote));
+  const catalogSpent = await syncCommittedCatalog(
+    env,
+    [det.sessionId, ...workspaces.movedSessionIds],
+    Math.max(0, budget - 11 - wrote),
+  );
 
   console.log(
     JSON.stringify({
@@ -1896,52 +1903,52 @@ function* jsonArrayPayloads(items: readonly unknown[], maxBytes: number): Genera
 
 /**
  * Persist the workspace each conversation ran in (from an Antigravity CLI history.jsonl) and move
- * this machine's top-level sessions to it. The table outlives the log, so a later transcript parse
- * finds its workspace in one indexed read whatever the upload order, and a truncated history never
- * forgets one. Only changed mappings and sessions are written; the latest workspace wins.
+ * this machine's top-level sessions listed there to it. The table outlives the log, so a later
+ * transcript parse finds its workspace in one indexed read whatever the upload order, and a truncated
+ * history never forgets one. Each payload's upsert and session move commit together in one batch
+ * (one subrequest per payload, normally one in total) and only touch the conversations in this log;
+ * only changed rows are written. Returns the sessions moved so the caller syncs their catalog rows.
  */
 async function recordAntigravityWorkspaces(
   file: FileRow,
   workspaces: ReadonlyMap<string, string>,
   env: Env,
-  budget: number,
-): Promise<number> {
+): Promise<{ spent: number; movedSessionIds: string[] }> {
   const entries = [...workspaces].map(([conversationId, cwd]) => [conversationId, cwd, deriveProjectName(cwd, null)]);
   let spent = 0;
+  const movedSessionIds: string[] = [];
   for (const payload of jsonArrayPayloads(entries, WORKSPACE_PAYLOAD_BYTES)) {
-    await env.DB.prepare(
-      `INSERT INTO agy_workspaces (machine_id, store, conversation_id, cwd, project_name)
-       SELECT ?1, ?2, json_extract(e.value, '$[0]'), json_extract(e.value, '$[1]'), json_extract(e.value, '$[2]')
-         FROM json_each(?3) e WHERE true
-       ON CONFLICT (machine_id, store, conversation_id) DO UPDATE SET
-         cwd = excluded.cwd, project_name = excluded.project_name
-       WHERE agy_workspaces.cwd IS NOT excluded.cwd`,
-    )
-      .bind(file.machine_id, file.store, payload)
-      .run();
+    const [, moved] = await env.DB.batch<{ session_id: string }>([
+      env.DB.prepare(
+        `INSERT INTO agy_workspaces (machine_id, store, conversation_id, cwd, project_name)
+         SELECT ?1, ?2, json_extract(e.value, '$[0]'), json_extract(e.value, '$[1]'), json_extract(e.value, '$[2]')
+           FROM json_each(?3) e WHERE true
+         ON CONFLICT (machine_id, store, conversation_id) DO UPDATE SET
+           cwd = excluded.cwd, project_name = excluded.project_name
+         WHERE agy_workspaces.cwd IS NOT excluded.cwd OR agy_workspaces.project_name IS NOT excluded.project_name`,
+      ).bind(file.machine_id, file.store, payload),
+      env.DB.prepare(
+        `UPDATE sessions SET cwd = json_extract(e.value, '$[1]'), project_name = json_extract(e.value, '$[2]')
+           FROM json_each(?3) e
+          WHERE sessions.session_id = json_extract(e.value, '$[0]')
+            AND sessions.machine_id = ?1 AND sessions.harness = ?2 AND sessions.is_sidechain = 0
+            AND (sessions.cwd IS NOT json_extract(e.value, '$[1]')
+              OR sessions.project_name IS NOT json_extract(e.value, '$[2]'))
+          RETURNING session_id`,
+      ).bind(file.machine_id, file.store, payload),
+    ]);
     spent += 1;
+    movedSessionIds.push(...(moved?.results ?? []).map((row) => row.session_id));
   }
-  const moved = await env.DB.prepare(
-    `UPDATE sessions SET cwd = w.cwd, project_name = w.project_name
-       FROM agy_workspaces w
-      WHERE w.machine_id = ?1 AND w.store = ?2 AND sessions.session_id = w.conversation_id
-        AND sessions.machine_id = ?1 AND sessions.harness = ?2 AND sessions.is_sidechain = 0
-        AND sessions.cwd IS NOT w.cwd
-      RETURNING session_id`,
-  )
-    .bind(file.machine_id, file.store)
-    .all<{ session_id: string }>();
-  spent += 1;
-  const sessionIds = moved.results.map((row) => row.session_id);
   console.log(JSON.stringify({
     event: 'parse.agy_workspaces',
     file_id: file.id,
     machine: file.machine_id,
     store: file.store,
     conversations: workspaces.size,
-    sessions_moved: sessionIds.length,
+    sessions_moved: movedSessionIds.length,
   }));
-  return spent + await syncCommittedCatalog(env, sessionIds, Math.max(0, budget - spent));
+  return { spent, movedSessionIds };
 }
 
 /** Read the .meta.json sibling of a subagent transcript's r2_key (agent-X.jsonl -> agent-X.meta.json), if present. */
@@ -2543,8 +2550,7 @@ async function writeSession(
              -- cwd comes from history.jsonl or subagent metadata) keeps the one already recorded.
              canonical_file_id = excluded.canonical_file_id, cwd = COALESCE(excluded.cwd, sessions.cwd),
              repo_url = excluded.repo_url,
-             project_name = CASE WHEN excluded.cwd IS NULL AND excluded.repo_url IS NULL
-               THEN sessions.project_name ELSE excluded.project_name END,
+             project_name = COALESCE(excluded.project_name, CASE WHEN excluded.cwd IS NULL THEN sessions.project_name END),
              git_branch = excluded.git_branch, models = excluded.models, primary_model = excluded.primary_model,
              first_interaction_title = excluded.first_interaction_title,
              title = COALESCE(excluded.title, sessions.title), started_at = excluded.started_at, ended_at = excluded.ended_at,

@@ -39,13 +39,18 @@ export async function parsePromptLog(
       continue;
     }
     if (line.text.trim() === '') continue;
-    let o: Record<string, unknown>;
+    let parsed: unknown;
     try {
-      o = JSON.parse(line.text) as Record<string, unknown>;
+      parsed = JSON.parse(line.text);
     } catch {
       session.stats.parseErrorLines++;
       continue;
     }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      session.stats.parseErrorLines++;
+      continue;
+    }
+    const o = parsed as Record<string, unknown>;
     // Antigravity CLI tags each prompt with its conversation and workspace; later lines win.
     const conversationId = str(o.conversationId)?.toLowerCase();
     const workspace = str(o.workspace);

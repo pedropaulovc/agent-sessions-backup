@@ -63,6 +63,8 @@ export async function loadNormalized(
   if (file.parent_tool_use_id) parsed.parentToolUseId = file.parent_tool_use_id;
   // Same for a workspace the consumer took from history.jsonl or subagent metadata.
   if (!parsed.cwd && file.cwd) parsed.cwd = file.cwd;
+  // Ingest-only: the consumer records it; the API shape never carried it.
+  delete parsed.conversationWorkspaces;
   return parsed;
 }
 
