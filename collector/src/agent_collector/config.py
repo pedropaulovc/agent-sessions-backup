@@ -49,6 +49,12 @@ DEFAULT_EXCLUDES: list[str] = [
     "*-shm",
     "*-journal",
     "*.lock",
+    # Lock files that their owner holds open for its whole lifetime, so every read fails with
+    # EACCES on Windows and the error repeats each run: Codex's provisioning guard in ~/.codex
+    # (renamed on every Codex restart) and Office's owner files (~$deck.pptx) next to any
+    # document an agent writes. Neither carries transcript content.
+    ".codex-provisioning-*.guard",
+    "~$*",
     "ide/**",
     "shell-snapshots/**",
     "projects/**/backups/**",

@@ -641,12 +641,14 @@ def test_scan_skips_posix_unix_socket_and_fifo():
 
 
 @pytest.mark.parametrize("stage", ["lstat", "stat"])
-@pytest.mark.parametrize("error, walk", [
-    (FileNotFoundError(2, "vanished"), "complete"),   # deleted since listing: proven gone
-    (PermissionError(13, "denied"), "incomplete"),    # exists but unreadable: proves nothing
-    (OSError(5, "I/O error"), "incomplete"),
+@pytest.mark.parametrize("error, delete, walk", [
+    (FileNotFoundError(2, "vanished"), True, "complete"),   # deleted since listing: proven gone
+    # Still listed (a Windows MAX_PATH miss raises the same error): proves nothing.
+    (FileNotFoundError(2, "not found"), False, "incomplete"),
+    (PermissionError(13, "denied"), False, "incomplete"),    # exists but unreadable
+    (OSError(5, "I/O error"), False, "incomplete"),
 ])
-def test_walk_state_after_an_entry_fails_to_stat(tmp_path, monkeypatch, stage, error, walk):
+def test_walk_state_after_an_entry_fails_to_stat(tmp_path, monkeypatch, stage, error, delete, walk):
     root = tmp_path / ".claude"
     root.mkdir()
     (root / "a.jsonl").write_text("{}")
@@ -659,6 +661,8 @@ def test_walk_state_after_an_entry_fails_to_stat(tmp_path, monkeypatch, stage, e
 
             def failing_lstat(path, *args, **kwargs):
                 if os.fspath(path).endswith("b.jsonl"):
+                    if delete:
+                        os.unlink(path)
                     raise error
                 return real_lstat(path, *args, **kwargs)
 
@@ -668,6 +672,8 @@ def test_walk_state_after_an_entry_fails_to_stat(tmp_path, monkeypatch, stage, e
 
             def failing_stat(self, *args, **kwargs):
                 if self.name == "b.jsonl":
+                    if delete:
+                        os.unlink(self)
                     raise error
                 return real_stat(self, *args, **kwargs)
 
@@ -675,3 +681,161 @@ def test_walk_state_after_an_entry_fails_to_stat(tmp_path, monkeypatch, stage, e
         assert [i.relpath for i in s.scan_store("claude", root)] == ["a.jsonl"]
         assert s.walk_state("claude") == walk
         assert s.walk_state("never-scanned") == scanner_mod.WALK_INCOMPLETE
+
+
+def test_default_excludes_skip_lifetime_lock_files(tmp_path):
+    """Codex's provisioning guard and Office owner files are held locked for their owner's whole
+    lifetime, so on Windows every read fails with EACCES and the error repeats each run. They carry
+    no transcript content, so the walk never yields them, while their neighbors are still captured."""
+    root = tmp_path / ".codex"
+    (root / "sessions").mkdir(parents=True)
+    (root / ".codex-provisioning-0123abcd.guard").write_text("")
+    (root / ".codex-provisioning-ffee.guard").write_text("")  # renamed on every Codex restart
+    (root / "sessions" / "rollout.jsonl").write_text("{}")
+    (root / "sessions" / "~$dryloader-deck-v2.pptx").write_text("owner")
+    (root / "sessions" / "~$Report.DOCX").write_text("owner")
+    (root / "sessions" / "dryloader-deck-v2.pptx").write_text("deck")
+    (root / "provisioning.guard.jsonl").write_text("{}")  # not a guard file
+
+    scanner = Scanner(config.DEFAULT_EXCLUDES)
+    try:
+        found = {it.relpath for it in scanner.scan_store("codex", root)}
+    finally:
+        scanner.close()
+
+    assert found == {
+        "sessions/rollout.jsonl", "sessions/dryloader-deck-v2.pptx", "provisioning.guard.jsonl",
+    }
+    counts = scanner.excluded_counts["codex"]
+    assert counts[".codex-provisioning-*.guard"] == 2
+    assert counts["~$*"] == 2
+
+
+def _walk_raising(real_walk, err_factory):
+    def walk(top, topdown=True, onerror=None, followlinks=False):
+        if onerror:
+            onerror(err_factory(top))
+        yield from real_walk(top, topdown=topdown, onerror=onerror, followlinks=followlinks)
+    return walk
+
+
+def test_walk_vanished_directory_is_warning_and_walk_stays_complete(tmp_path, monkeypatch):
+    """agy deletes its own directories mid-walk. A subtree whose parent no longer lists it is
+    proven gone, like a file deleted since listing: a warning, not an error, and the walk stays
+    complete so asset-event pruning still runs."""
+    root = tmp_path / "antigravity-cli"
+    root.mkdir()
+    (root / "a.jsonl").write_text("{}")
+
+    def gone(top):
+        err = FileNotFoundError(2, "No such file or directory")
+        err.filename = str(Path(top) / "brain-deleted")
+        return err
+
+    monkeypatch.setattr(scanner_mod.os, "walk", _walk_raising(os.walk, gone))
+    scanner = Scanner([])
+    try:
+        found = {it.relpath for it in scanner.scan_store("agy", root)}
+    finally:
+        scanner.close()
+
+    assert found == {"a.jsonl"}
+    assert [e["code"] for e in scanner.events] == ["walk_vanished"]
+    assert scanner.events[0]["level"] == "warn" and scanner.events[0]["store"] == "agy"
+    assert scanner.walk_state("agy") == scanner_mod.WALK_COMPLETE
+
+
+def test_walk_not_found_for_listed_directory_stays_error(tmp_path, monkeypatch):
+    """FileNotFoundError is not proof of deletion: Windows raises WinError 3 for a path past
+    MAX_PATH that still exists. When the parent still lists the entry it stays a walk_error and the
+    walk is incomplete, so transcripts are never dropped without an error."""
+    root = tmp_path / "antigravity-cli"
+    (root / "too-long").mkdir(parents=True)
+
+    def not_found(top):
+        err = FileNotFoundError(2, "The system cannot find the path specified")
+        err.filename = str(Path(top) / "too-long")
+        return err
+
+    monkeypatch.setattr(scanner_mod.os, "walk", _walk_raising(os.walk, not_found))
+    scanner = Scanner([])
+    try:
+        list(scanner.scan_store("agy", root))
+    finally:
+        scanner.close()
+
+    ev = next(e for e in scanner.events if e["code"] == "walk_error")
+    assert ev["level"] == "error" and "too-long" in ev["message"]
+    assert scanner.walk_state("agy") == scanner_mod.WALK_INCOMPLETE
+
+
+def test_walk_not_found_for_root_stays_error(tmp_path, monkeypatch):
+    """A store root that disappears after the exists() check is not churn inside the store."""
+    root = tmp_path / "antigravity-cli"
+    root.mkdir()
+
+    def root_gone(top):
+        err = FileNotFoundError(2, "No such file or directory")
+        err.filename = str(top)
+        return err
+
+    def walk(top, topdown=True, onerror=None, followlinks=False):
+        Path(top).rmdir()  # really gone, so only the store-root boundary keeps this an error
+        if onerror:
+            onerror(root_gone(top))
+        return iter(())
+
+    monkeypatch.setattr(scanner_mod.os, "walk", walk)
+    scanner = Scanner([])
+    try:
+        list(scanner.scan_store("agy", root))
+    finally:
+        scanner.close()
+
+    assert [e["code"] for e in scanner.events] == ["walk_error"]
+    assert scanner.walk_state("agy") == scanner_mod.WALK_INCOMPLETE
+
+
+def test_path_vanished_requires_a_clean_ancestor_listing(tmp_path):
+    root = tmp_path / "store"
+    (root / "kept").mkdir(parents=True)
+    (root / "here.jsonl").write_text("{}")
+    assert scanner_mod.path_vanished(root / "gone.jsonl", root)
+    assert not scanner_mod.path_vanished(root / "here.jsonl", root)
+    # A pruned subtree removes the parent too: climb to the first listable ancestor.
+    assert scanner_mod.path_vanished(root / "brain" / "uuid" / ".system_generated", root)
+    # A missing child under a directory that still exists and lists it is not proof.
+    assert not scanner_mod.path_vanished(root / "kept", root)
+    # Never climb to or above the store root, and never call the root itself vanished.
+    gone_root = tmp_path / "gone-store"
+    assert not scanner_mod.path_vanished(gone_root / "a" / "b.jsonl", gone_root)
+    assert not scanner_mod.path_vanished(root, root)
+    assert not scanner_mod.path_vanished(tmp_path / "elsewhere.jsonl", root)
+
+
+@pytest.mark.parametrize("path", ["/", ".", "..", "", "a/.."])
+def test_path_vanished_rejects_roots_and_dot_entries(path):
+    assert not scanner_mod.path_vanished(path)
+
+
+def test_walk_vanished_subtree_whose_parent_is_also_gone(tmp_path, monkeypatch):
+    """agy prunes brain/<uuid>/... whole: by the time os.walk scans the buffered child, its parent
+    is gone too. That is still proven deletion, not a walk_error."""
+    root = tmp_path / "antigravity-cli"
+    (root / "brain").mkdir(parents=True)
+    (root / "a.jsonl").write_text("{}")
+
+    def gone(top):
+        err = FileNotFoundError(3, "The system cannot find the path specified")
+        err.filename = str(Path(top) / "brain" / "0f1e" / ".system_generated")
+        return err
+
+    monkeypatch.setattr(scanner_mod.os, "walk", _walk_raising(os.walk, gone))
+    scanner = Scanner([])
+    try:
+        list(scanner.scan_store("agy", root))
+    finally:
+        scanner.close()
+
+    assert [e["code"] for e in scanner.events] == ["walk_vanished"]
+    assert scanner.walk_state("agy") == scanner_mod.WALK_COMPLETE

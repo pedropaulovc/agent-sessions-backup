@@ -29,6 +29,7 @@ from .external_images import (
 )
 from .scanner import (
     WALK_COMPLETE, Scanner, ScanItem, read_exact, read_range, hash_bytes, hash_file_prefix,
+    path_vanished,
 )
 from .state import State, OverlapLock, now_iso, state_path
 from .transport import Transport, DevAuth, MtlsAuth, Upload, MIN_CURL_VERSION, normalize_thumbprint
@@ -38,6 +39,11 @@ from .transport import Transport, DevAuth, MtlsAuth, Upload, MIN_CURL_VERSION, n
 MULTIPART_UPLOADED = "uploaded"
 MULTIPART_UNCHANGED = "unchanged"
 MULTIPART_FAILED = "failed"
+MULTIPART_VANISHED = "vanished"  # the tool deleted the source mid-upload: proven gone, no retry
+
+
+class _SourceVanished(Exception):
+    """Raised inside a multipart attempt when the source was deleted after the scan listed it."""
 
 # A verify-failure (hub reassembled the wrong bytes) or a transient error retries the whole
 # create->parts->complete this many times before giving up and surfacing a heartbeat error.
@@ -156,6 +162,11 @@ def _snapshot_external_asset(scanner: Scanner, store: str, asset: ExternalAsset)
     return ScanItem(store, asset.relpath, size, asset.mtime_ns, Path(path), True), None
 
 
+# How an item's error should be reported (enum, not a bool).
+FAILURE_ERROR = "error"        # a real failure: error-level upload_failed event, counted
+FAILURE_VANISHED = "vanished"  # deleted between scan and read: proven gone, warn only
+
+
 @dataclass
 class ItemResult:
     changed: bool = False
@@ -165,6 +176,38 @@ class ItemResult:
     seen: int = 0
     would_upload_count: int = 0
     error: str | None = None
+    failure: str = FAILURE_ERROR
+
+
+def _store_root(item: ScanItem) -> Path:
+    """The store root a non-snapshot item was scanned under (source_path minus its relpath)."""
+    return Path(item.source_path).parents[item.relpath.count("/")]
+
+
+def _vanished(item: ScanItem, e: OSError) -> bool:
+    """True when a read failed because the tool deleted the file after the scan listed it.
+    Snapshot temp files are ours, so their failures are never the tool's churn."""
+    return (isinstance(e, FileNotFoundError) and not item.is_snapshot
+            and path_vanished(item.source_path, _store_root(item)))
+
+
+def _read_failure(st: State, item: ScanItem, row, e: OSError) -> ItemResult:
+    """Record a failed read of item's source and classify it.
+
+    A file the tool deleted after the scan listed it is proven gone, the same as one the scanner
+    finds gone at lstat, so it is reported as a warning and its state row is left as it was: the
+    hub still holds the last upload, and an error row for a file that no longer exists would stay
+    in `status` forever. Any other read failure stays an error. A locked file (EACCES / sharing
+    violation on Windows) is deliberately NOT downgraded: the same errno means a broken ACL on a
+    real transcript, and lock files held for a process lifetime are excluded by name instead
+    (DEFAULT_EXCLUDES)."""
+    error = f"{item.relpath}: read failed: {e}"
+    if _vanished(item, e):
+        return ItemResult(error=error, failure=FAILURE_VANISHED)
+    if row:
+        st.upsert_file(row.store, row.relpath, row.size, row.mtime_ns, row.sha256,
+                       "error", error=f"read failed: {e}")
+    return ItemResult(error=error)
 
 
 def _asset_event_dict(event, store: str) -> dict:
@@ -323,6 +366,12 @@ def _do_run(cfg: config_mod.Config, st: State) -> int:
                         total_bytes += res.bytes
                         stats[store]["files_uploaded"] += 1
                         stats[store]["bytes_uploaded"] += res.bytes
+                    if res.error and res.failure == FAILURE_VANISHED:
+                        events.append({
+                            "level": "warn", "code": "file_vanished",
+                            "message": res.error[:500], "count": 1, "store": store,
+                        })
+                        continue
                     if res.error:
                         errors += 1
                         events.append({
@@ -397,10 +446,7 @@ def _process_item(cfg, st: State, transport: Transport, scanner: Scanner, item: 
         data = read_exact(item.source_path, item.size)
     except OSError as e:
         # File vanished/changed perms between scan and read: record and keep going.
-        if row:
-            st.upsert_file(row.store, row.relpath, row.size, row.mtime_ns, row.sha256,
-                           "error", error=f"read failed: {e}")
-        return ItemResult(error=f"{item.relpath}: read failed: {e}")
+        return _read_failure(st, item, row, e)
     sha = hash_bytes(data)
 
     if row and row.sha256 == sha and row.status == "ok":
@@ -451,10 +497,7 @@ def _process_large_item(cfg, st: State, transport: Transport, item: ScanItem,
     try:
         sha = hash_file_prefix(item.source_path, item.size)
     except OSError as e:
-        if row:
-            st.upsert_file(row.store, row.relpath, row.size, row.mtime_ns, row.sha256,
-                           "error", error=f"read failed: {e}")
-        return ItemResult(error=f"{item.relpath}: read failed: {e}")
+        return _read_failure(st, item, row, e)
 
     if row and row.sha256 == sha and row.status == "ok":
         # Content identical though metadata changed: refresh state, skip the wire.
@@ -470,6 +513,8 @@ def _process_large_item(cfg, st: State, transport: Transport, item: ScanItem,
         st.upsert_file(item.store, item.relpath, item.size, item.mtime_ns, sha, "ok",
                        uploaded_size=item.size, uploaded_at=now_iso())
         return ItemResult(changed=True)
+    if result == MULTIPART_VANISHED:  # proven gone: leave the row as it was (see _read_failure)
+        return ItemResult(error=f"{item.relpath}: {detail}", failure=FAILURE_VANISHED)
 
     st.upsert_file(item.store, item.relpath, item.size, item.mtime_ns, sha, "error",
                    error=f"multipart: {detail}"[:400])
@@ -507,7 +552,10 @@ def _multipart_send_parts(transport: Transport, base_url: str, item: ScanItem, u
         try:
             data = read_range(item.source_path, offset, length)
         except OSError as e:
-            # Source truncated/removed/unreadable mid-upload: fail this file cleanly so the caller
+            if _vanished(item, e):
+                # Deleted by its tool: no retry can read it, so stop all attempts.
+                raise _SourceVanished(f"read failed on part {i + 1}: {e}") from e
+            # Source truncated/unreadable mid-upload: fail this file cleanly so the caller
             # aborts the upload and emits upload_failed, and the run continues to the next file.
             return None, f"read failed on part {i + 1}: {e}"
         if len(data) != length:
@@ -560,7 +608,12 @@ def _upload_multipart(cfg, transport: Transport, item: ScanItem, sha: str) -> tu
             last_error = f"create HTTP {status}: {body[:200]}"
             continue
 
-        parts, detail = _multipart_send_parts(transport, base_url, item, upload_id, part_size, item.size)
+        try:
+            parts, detail = _multipart_send_parts(transport, base_url, item, upload_id, part_size,
+                                                  item.size)
+        except _SourceVanished as e:
+            _multipart_abort(transport, base_url, upload_id)
+            return MULTIPART_VANISHED, str(e)
         if parts is not None:
             # complete re-declares the whole-object contract (hash/mtime/size) so the hub verifies
             # the reassembled object against the same sha256 the upload was opened with.
@@ -799,7 +852,15 @@ def _do_backfill(cfg, st: State, concurrency: int, dry_run: bool) -> int:
     return 1 if incomplete else 0
 
 
+def _vanished_event(item, detail) -> dict:
+    return {"level": "warn", "code": "file_vanished",
+            "message": f"{item.relpath}: {detail}"[:500], "count": 1, "store": item.store}
+
+
 def _record_file_error(events, totals, item, e, code: str = "read_failed") -> None:
+    if code == "read_failed" and _vanished(item, e):
+        events.append(_vanished_event(item, e))  # deleted since the scan: not a backfill gap
+        return
     totals["read_errors"] += 1
     events.append({"level": "error", "code": code,
                    "message": f"{item.relpath}: {e}"[:500], "count": 1, "store": item.store})
@@ -889,6 +950,8 @@ def _backfill_chunk(cfg, st: State, transport: Transport, scanner: Scanner,
                            uploaded_size=item.size, uploaded_at=now_iso())
             if not item.is_snapshot:
                 successful_parents.append(item)
+        elif result == MULTIPART_VANISHED:
+            events.append(_vanished_event(item, detail))
         else:
             totals["failed"] += 1
             st.upsert_file(item.store, item.relpath, item.size, item.mtime_ns, sha, "error",

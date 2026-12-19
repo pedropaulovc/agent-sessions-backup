@@ -378,7 +378,7 @@ def test_wal_db_commit_reuploaded(tmp_path, hub):
     conn.close()
 
 
-def test_read_race_records_error_and_continues(tmp_path, hub, monkeypatch):
+def test_read_race_records_error_and_continues(tmp_path, hub, monkeypatch, capsys):
     root = tmp_path / "claude"
     root.mkdir()
     (root / "a.jsonl").write_text("vanishes")
@@ -399,7 +399,113 @@ def test_read_race_records_error_and_continues(tmp_path, hub, monkeypatch):
     assert ("m1", "claude", "b.jsonl") in hub.files      # other file still uploaded
     assert ("m1", "claude", "a.jsonl") not in hub.files
     events = hub.heartbeats[-1]["events"]
-    assert any("read failed" in e["message"] for e in events)
+    # a.jsonl is still listed, so the FileNotFoundError proves nothing (a Windows MAX_PATH miss
+    # raises the same): it stays an error, never a file_vanished warning.
+    failed = [e for e in events if "read failed" in e["message"]]
+    assert len(failed) == 1
+    assert failed[0]["code"] == "upload_failed" and failed[0]["level"] == "error"
+    assert not any(e["code"] == "file_vanished" for e in events)
+    summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert summary["errors"] == 1
+
+
+def test_read_of_deleted_file_is_warning_not_error(tmp_path, hub, monkeypatch, capsys):
+    """A file the tool deletes between the scan and the read is proven gone: a file_vanished
+    warning, not an error-level upload_failed, and it does not count as a run error."""
+    root = tmp_path / "claude"
+    root.mkdir()
+    (root / "a.jsonl").write_text("vanishes")
+    (root / "b.jsonl").write_text("survives")
+    cfg = _cfg(hub, root)
+
+    real_read = run_mod.read_exact
+
+    def deleting_read(path, size):
+        if path.name == "a.jsonl":
+            path.unlink()
+        return real_read(path, size)
+
+    monkeypatch.setattr(run_mod, "read_exact", deleting_read)
+    with State(tmp_path / "state.db") as st:
+        rc = run_mod._do_run(cfg, st)
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert summary["errors"] == 0
+    assert ("m1", "claude", "b.jsonl") in hub.files
+    events = hub.heartbeats[-1]["events"]
+    vanished = [e for e in events if e["code"] == "file_vanished"]
+    assert len(vanished) == 1 and vanished[0]["level"] == "warn"
+    assert "a.jsonl" in vanished[0]["message"]
+    assert not any(e["code"] == "upload_failed" for e in events)
+
+
+def test_deleted_file_keeps_its_previous_state_row(tmp_path, hub, monkeypatch):
+    """A previously uploaded file that changes and is then deleted before the read keeps its ok
+    row: the hub holds the last upload, and an error row for a file that no longer exists would
+    stay in `status` forever because the file is never scanned again."""
+    root = tmp_path / "claude"
+    root.mkdir()
+    (root / "a.jsonl").write_text("v1")
+    cfg = _cfg(hub, root)
+    with State(tmp_path / "state.db") as st:
+        run_mod._do_run(cfg, st)
+        before = st.get_file("claude", "a.jsonl")
+        assert before.status == "ok"
+        (root / "a.jsonl").write_text("v2-longer")  # misses the size+mtime fast path
+
+        real_read = run_mod.read_exact
+
+        def deleting_read(path, size):
+            if path.name == "a.jsonl":
+                path.unlink()
+            return real_read(path, size)
+
+        monkeypatch.setattr(run_mod, "read_exact", deleting_read)
+        run_mod._do_run(cfg, st)
+        after = st.get_file("claude", "a.jsonl")
+    assert after.status == "ok" and after.sha256 == before.sha256
+    assert any(e["code"] == "file_vanished" for e in hub.heartbeats[-1]["events"])
+
+
+def test_backfill_deleted_file_is_warning_and_exits_zero(tmp_path, hub, monkeypatch):
+    root = tmp_path / "claude"
+    root.mkdir()
+    (root / "a.jsonl").write_text("vanishes")
+    (root / "b.jsonl").write_text("ok")
+    cfg = _cfg(hub, root)
+    real_read = run_mod.read_exact
+
+    def deleting_read(path, size):
+        if path.name == "a.jsonl":
+            path.unlink()
+        return real_read(path, size)
+
+    monkeypatch.setattr(run_mod, "read_exact", deleting_read)
+    with State(tmp_path / "state.db") as st:
+        rc = run_mod._do_backfill(cfg, st, concurrency=2, dry_run=False)
+        _ids, buffered = st.drain_events(10)
+    assert rc == 0  # a file deleted since the scan is not a backfill gap
+    assert [(e["code"], e["level"]) for e in buffered] == [("file_vanished", "warn")]
+    assert ("m1", "claude", "b.jsonl") in hub.files
+
+
+def test_locked_file_read_stays_error(tmp_path, hub, monkeypatch):
+    """EACCES (a Windows sharing/lock violation) is NOT downgraded: the same errno is a broken ACL
+    on a real transcript. Lifetime lock files are excluded by name instead."""
+    root = tmp_path / "claude"
+    root.mkdir()
+    (root / "a.jsonl").write_text("locked")
+    cfg = _cfg(hub, root)
+
+    def locked_read(path, size):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(run_mod, "read_exact", locked_read)
+    with State(tmp_path / "state.db") as st:
+        run_mod._do_run(cfg, st)
+    events = hub.heartbeats[-1]["events"]
+    failed = [e for e in events if e["code"] == "upload_failed"]
+    assert len(failed) == 1 and failed[0]["level"] == "error"
 
 
 def test_wsl_mount_root_skipped_and_event_emitted(tmp_path, hub, monkeypatch):
