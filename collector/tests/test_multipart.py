@@ -295,3 +295,48 @@ def test_multipart_unchanged_shortcircuit_skips_reupload(tmp_env, hub):
     assert hub.part_attempts == 0  # unchanged: no parts uploaded
     assert not hub.multipart
     assert row.status == "ok"
+
+
+def test_multipart_source_deleted_mid_upload_is_warning_without_retries(tmp_env, hub, monkeypatch):
+    """A large file its tool deletes mid-upload can never be read again: abort once, emit a
+    file_vanished warning instead of upload_failed, and keep its previous state row."""
+    root = tmp_env / "claude"
+    root.mkdir()
+    _write(root, "a-gone.jsonl", b"G" * 5000)
+    cfg = _cfg(hub, root)
+    real = run_mod.read_range
+
+    def deleting(path, offset, length):
+        if path.name == "a-gone.jsonl" and offset > 0:
+            path.unlink(missing_ok=True)
+        return real(path, offset, length)
+
+    monkeypatch.setattr(run_mod, "read_range", deleting)
+    with State(tmp_env / "state.db") as st:
+        run_mod._do_run(cfg, st)
+        assert st.get_file("claude", "a-gone.jsonl") is None  # no error row for a deleted file
+
+    assert len(hub.aborts) == 1  # one attempt, aborted, no retries
+    events = hub.heartbeats[-1]["events"]
+    assert [(e["code"], e["level"]) for e in events if "a-gone" in e["message"]] == [
+        ("file_vanished", "warn")]
+
+
+def test_multipart_source_deleted_before_hash_is_warning(tmp_env, hub, monkeypatch):
+    root = tmp_env / "claude"
+    root.mkdir()
+    _write(root, "a-gone.jsonl", b"G" * 5000)
+    cfg = _cfg(hub, root)
+    real = run_mod.hash_file_prefix
+
+    def deleting(path, size):
+        if path.name == "a-gone.jsonl":
+            path.unlink()
+        return real(path, size)
+
+    monkeypatch.setattr(run_mod, "hash_file_prefix", deleting)
+    with State(tmp_env / "state.db") as st:
+        run_mod._do_run(cfg, st)
+    events = hub.heartbeats[-1]["events"]
+    assert [(e["code"], e["level"]) for e in events if "a-gone" in e["message"]] == [
+        ("file_vanished", "warn")]

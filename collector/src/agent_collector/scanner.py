@@ -120,7 +120,7 @@ WALK_COMPLETE = "complete"
 WALK_INCOMPLETE = "incomplete"     # missing root, walk_error, or an unreadable entry
 
 
-def _entry_kind(path: Path) -> str:
+def _entry_kind(path: Path, root: Path | None = None) -> str:
     """Classify a walked entry from ONE lstat.
 
     Symlinks, sockets and FIFOs fail S_ISREG. On Windows, AF_UNIX sockets and WSL LX special
@@ -132,7 +132,8 @@ def _entry_kind(path: Path) -> str:
     try:
         st = os.lstat(path)
     except FileNotFoundError:
-        return ENTRY_GONE
+        # Gone only if the directory no longer lists it; a MAX_PATH miss proves nothing.
+        return ENTRY_GONE if path_vanished(path, root) else ENTRY_UNREADABLE
     except OSError:
         return ENTRY_UNREADABLE
     if getattr(st, "st_reparse_tag", 0) in _UNOPENABLE_REPARSE_TAGS:
@@ -140,20 +141,37 @@ def _entry_kind(path: Path) -> str:
     return ENTRY_REGULAR if stat.S_ISREG(st.st_mode) else ENTRY_NOT_REGULAR
 
 
-def path_vanished(path: str | os.PathLike) -> bool:
-    """True only when the entry is proven gone: its parent still lists cleanly and no longer
-    contains it.
+def path_vanished(path: str | os.PathLike, stop_at: str | os.PathLike | None = None) -> bool:
+    """True only when the entry is proven gone: the nearest ancestor that still lists cleanly no
+    longer contains the topmost missing directory on the way down to it.
 
     A FileNotFoundError alone is not proof. Windows also maps ERROR_PATH_NOT_FOUND (WinError 3)
     to it for a path past MAX_PATH, where the entry still exists and its transcripts would be
-    lost without a signal. Listing the parent tells those cases apart.
+    lost without a signal. Listing an ancestor tells those cases apart: a too-long path is still
+    listed by its first short-enough ancestor.
+
+    A tool that prunes a whole subtree (agy's brain/<uuid>/...) removes the parent along with the
+    entry, so the check climbs while a parent is itself missing. It never climbs to or above
+    ``stop_at`` (the store root): a vanished store root is not churn inside the store.
     """
-    p = Path(path)
-    try:
-        names = os.listdir(p.parent)
-    except OSError:
+    cur = Path(path)
+    stop = Path(stop_at) if stop_at is not None else None
+    if not cur.name or cur.name in (".", "..") or cur.parent == cur:
         return False
-    return p.name not in names
+    if stop is not None and (cur == stop or stop not in cur.parents):
+        return False
+    while True:
+        try:
+            names = os.listdir(cur.parent)
+        except FileNotFoundError:
+            parent = cur.parent
+            if parent == stop or parent.parent == parent:
+                return False
+            cur = parent
+            continue
+        except OSError:
+            return False
+        return cur.name not in names
 
 
 def _snapshot_sqlite(src: Path, dst: Path, deadline_s: float = SNAPSHOT_DEADLINE_S) -> str:
@@ -280,8 +298,7 @@ class Scanner:
             # os.walk silently drops an unreadable/vanished subtree without a callback;
             # surface it so capture-all never loses transcripts without a signal.
             filename = getattr(err, "filename", None)
-            if (isinstance(err, FileNotFoundError) and filename
-                    and Path(filename) != root and path_vanished(filename)):
+            if isinstance(err, FileNotFoundError) and filename and path_vanished(filename, root):
                 # The tool deleted this directory after its parent was listed (agy prunes its
                 # own trees mid-walk). Like a file deleted since listing, it is proven gone, so
                 # the walk stays complete; a warning keeps the churn visible.
@@ -323,21 +340,25 @@ class Scanner:
                     self.excluded_counts[store][hit] += 1
                     continue
                 path = Path(dirpath) / fname
-                kind = _entry_kind(path)
+                kind = _entry_kind(path, root)
                 if kind == ENTRY_UNREADABLE:
                     self.walk_states[store] = WALK_INCOMPLETE
                     continue
                 if kind != ENTRY_REGULAR:
                     continue  # not a regular file, or deleted since listing (proven gone)
-                item = self._make_item(store, relpath, path)
+                item = self._make_item(store, relpath, path, root)
                 if item:
                     yield item
 
-    def _make_item(self, store: str, relpath: str, path: Path) -> ScanItem | None:
+    def _make_item(self, store: str, relpath: str, path: Path,
+                   root: Path | None = None) -> ScanItem | None:
         try:
             st = path.stat()
         except FileNotFoundError:
-            return None  # deleted since listing: proven gone, the walk stays complete
+            if path_vanished(path, root):
+                return None  # deleted since listing: proven gone, the walk stays complete
+            self.walk_states[store] = WALK_INCOMPLETE
+            return None
         except OSError:
             self.walk_states[store] = WALK_INCOMPLETE
             return None
