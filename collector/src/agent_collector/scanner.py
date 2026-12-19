@@ -140,6 +140,22 @@ def _entry_kind(path: Path) -> str:
     return ENTRY_REGULAR if stat.S_ISREG(st.st_mode) else ENTRY_NOT_REGULAR
 
 
+def path_vanished(path: str | os.PathLike) -> bool:
+    """True only when the entry is proven gone: its parent still lists cleanly and no longer
+    contains it.
+
+    A FileNotFoundError alone is not proof. Windows also maps ERROR_PATH_NOT_FOUND (WinError 3)
+    to it for a path past MAX_PATH, where the entry still exists and its transcripts would be
+    lost without a signal. Listing the parent tells those cases apart.
+    """
+    p = Path(path)
+    try:
+        names = os.listdir(p.parent)
+    except OSError:
+        return False
+    return p.name not in names
+
+
 def _snapshot_sqlite(src: Path, dst: Path, deadline_s: float = SNAPSHOT_DEADLINE_S) -> str:
     """Bounded consistent snapshot via the backup API. Returns one of SNAPSHOT_OK /
     SNAPSHOT_NOT_A_DB / SNAPSHOT_LOCKED / SNAPSHOT_FAILED.
@@ -263,6 +279,18 @@ class Scanner:
         def _onerror(err: OSError) -> None:
             # os.walk silently drops an unreadable/vanished subtree without a callback;
             # surface it so capture-all never loses transcripts without a signal.
+            filename = getattr(err, "filename", None)
+            if (isinstance(err, FileNotFoundError) and filename
+                    and Path(filename) != root and path_vanished(filename)):
+                # The tool deleted this directory after its parent was listed (agy prunes its
+                # own trees mid-walk). Like a file deleted since listing, it is proven gone, so
+                # the walk stays complete; a warning keeps the churn visible.
+                self.events.append({
+                    "level": "warn", "code": "walk_vanished",
+                    "message": f"{filename}: deleted during the walk"[:500],
+                    "count": 1, "store": store,
+                })
+                return
             self.walk_states[store] = WALK_INCOMPLETE
             self.events.append({
                 "level": "error", "code": "walk_error",

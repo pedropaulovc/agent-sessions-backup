@@ -29,6 +29,7 @@ from .external_images import (
 )
 from .scanner import (
     WALK_COMPLETE, Scanner, ScanItem, read_exact, read_range, hash_bytes, hash_file_prefix,
+    path_vanished,
 )
 from .state import State, OverlapLock, now_iso, state_path
 from .transport import Transport, DevAuth, MtlsAuth, Upload, MIN_CURL_VERSION, normalize_thumbprint
@@ -156,6 +157,11 @@ def _snapshot_external_asset(scanner: Scanner, store: str, asset: ExternalAsset)
     return ScanItem(store, asset.relpath, size, asset.mtime_ns, Path(path), True), None
 
 
+# How an item's error should be reported (enum, not a bool).
+FAILURE_ERROR = "error"        # a real failure: error-level upload_failed event, counted
+FAILURE_VANISHED = "vanished"  # deleted between scan and read: proven gone, warn only
+
+
 @dataclass
 class ItemResult:
     changed: bool = False
@@ -165,6 +171,25 @@ class ItemResult:
     seen: int = 0
     would_upload_count: int = 0
     error: str | None = None
+    failure: str = FAILURE_ERROR
+
+
+def _read_failure(st: State, item: ScanItem, row, e: OSError) -> ItemResult:
+    """Record a failed read of item's source and classify it.
+
+    A file the tool deleted after the scan listed it is proven gone, the same as one the scanner
+    finds gone at lstat, so it is reported as a warning. Any other read failure stays an error.
+    A locked file (EACCES / sharing violation on Windows) is deliberately NOT downgraded: the same
+    errno means a broken ACL on a real transcript, and lock files held for a process lifetime are
+    excluded by name instead (DEFAULT_EXCLUDES)."""
+    if row:
+        st.upsert_file(row.store, row.relpath, row.size, row.mtime_ns, row.sha256,
+                       "error", error=f"read failed: {e}")
+    failure = (FAILURE_VANISHED
+               if isinstance(e, FileNotFoundError) and not item.is_snapshot
+               and path_vanished(item.source_path)
+               else FAILURE_ERROR)
+    return ItemResult(error=f"{item.relpath}: read failed: {e}", failure=failure)
 
 
 def _asset_event_dict(event, store: str) -> dict:
@@ -323,6 +348,12 @@ def _do_run(cfg: config_mod.Config, st: State) -> int:
                         total_bytes += res.bytes
                         stats[store]["files_uploaded"] += 1
                         stats[store]["bytes_uploaded"] += res.bytes
+                    if res.error and res.failure == FAILURE_VANISHED:
+                        events.append({
+                            "level": "warn", "code": "file_vanished",
+                            "message": res.error[:500], "count": 1, "store": store,
+                        })
+                        continue
                     if res.error:
                         errors += 1
                         events.append({
@@ -397,10 +428,7 @@ def _process_item(cfg, st: State, transport: Transport, scanner: Scanner, item: 
         data = read_exact(item.source_path, item.size)
     except OSError as e:
         # File vanished/changed perms between scan and read: record and keep going.
-        if row:
-            st.upsert_file(row.store, row.relpath, row.size, row.mtime_ns, row.sha256,
-                           "error", error=f"read failed: {e}")
-        return ItemResult(error=f"{item.relpath}: read failed: {e}")
+        return _read_failure(st, item, row, e)
     sha = hash_bytes(data)
 
     if row and row.sha256 == sha and row.status == "ok":
@@ -451,10 +479,7 @@ def _process_large_item(cfg, st: State, transport: Transport, item: ScanItem,
     try:
         sha = hash_file_prefix(item.source_path, item.size)
     except OSError as e:
-        if row:
-            st.upsert_file(row.store, row.relpath, row.size, row.mtime_ns, row.sha256,
-                           "error", error=f"read failed: {e}")
-        return ItemResult(error=f"{item.relpath}: read failed: {e}")
+        return _read_failure(st, item, row, e)
 
     if row and row.sha256 == sha and row.status == "ok":
         # Content identical though metadata changed: refresh state, skip the wire.

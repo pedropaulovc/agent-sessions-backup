@@ -402,6 +402,55 @@ def test_read_race_records_error_and_continues(tmp_path, hub, monkeypatch):
     assert any("read failed" in e["message"] for e in events)
 
 
+def test_read_of_deleted_file_is_warning_not_error(tmp_path, hub, monkeypatch, capsys):
+    """A file the tool deletes between the scan and the read is proven gone: a file_vanished
+    warning, not an error-level upload_failed, and it does not count as a run error."""
+    root = tmp_path / "claude"
+    root.mkdir()
+    (root / "a.jsonl").write_text("vanishes")
+    (root / "b.jsonl").write_text("survives")
+    cfg = _cfg(hub, root)
+
+    real_read = run_mod.read_exact
+
+    def deleting_read(path, size):
+        if path.name == "a.jsonl":
+            path.unlink()
+        return real_read(path, size)
+
+    monkeypatch.setattr(run_mod, "read_exact", deleting_read)
+    with State(tmp_path / "state.db") as st:
+        rc = run_mod._do_run(cfg, st)
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert summary["errors"] == 0
+    assert ("m1", "claude", "b.jsonl") in hub.files
+    events = hub.heartbeats[-1]["events"]
+    vanished = [e for e in events if e["code"] == "file_vanished"]
+    assert len(vanished) == 1 and vanished[0]["level"] == "warn"
+    assert "a.jsonl" in vanished[0]["message"]
+    assert not any(e["code"] == "upload_failed" for e in events)
+
+
+def test_locked_file_read_stays_error(tmp_path, hub, monkeypatch):
+    """EACCES (a Windows sharing/lock violation) is NOT downgraded: the same errno is a broken ACL
+    on a real transcript. Lifetime lock files are excluded by name instead."""
+    root = tmp_path / "claude"
+    root.mkdir()
+    (root / "a.jsonl").write_text("locked")
+    cfg = _cfg(hub, root)
+
+    def locked_read(path, size):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(run_mod, "read_exact", locked_read)
+    with State(tmp_path / "state.db") as st:
+        run_mod._do_run(cfg, st)
+    events = hub.heartbeats[-1]["events"]
+    failed = [e for e in events if e["code"] == "upload_failed"]
+    assert len(failed) == 1 and failed[0]["level"] == "error"
+
+
 def test_wsl_mount_root_skipped_and_event_emitted(tmp_path, hub, monkeypatch):
     monkeypatch.setattr(config, "detect_platform_tag", lambda: "wsl")
     root = tmp_path / "claude"
