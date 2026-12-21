@@ -31,7 +31,7 @@ Full-text search also indexes stored session titles and the displayed first-inte
 In the viewer:
 
 - Transcripts stay visible by default. Expand **Activity trace** for the current page's model and tool activity, event and error filters, and links back to turns. Duration shows recorded OMP timing spans or timestamp markers; Sequence includes events without timestamps. Per-tool totals include only recorded durations and may overlap.
-- Codex CLI prompts with embedded raster sheets render text and images in source order without the CLI's `<image …>` wrappers. The hub accepts Codex JSONL records up to 16 MiB (2 MiB for other harnesses) and stores exact base64 byte ranges for indexed images. Older image rows fail closed until reindexed via `POST /api/v1/admin/reindex` with `{"prefix":"raw/<machine>/codex/"}`.
+- Codex CLI prompts with embedded raster sheets render text and images in source order without the CLI's `<image …>` wrappers. The hub accepts Codex JSONL records up to 16 MiB (2 MiB for other harnesses) and stores exact base64 byte ranges for indexed images. Older image rows fail closed until reindexed via `POST /api/v1/admin/reindex` with `{"prefix":"raw/<machine>/codex/"}`; repeat until `200` / `done: true` (enqueueing finished) and wait for `index_state: "ready"`.
 - OMP's collapsed System entry includes captured tool declarations and tool configuration as formatted JSON when `omp-system-prompt` contains `data.providerContext`. Older records without those fields cannot recover historical schemas.
 - The **Skills** tab lists every current `SKILL.md` backup from `~/.omp/agent/managed-skills` and `~/.omp/agent/memories/*/skills/`, showing its source, machine, hash, escaped source text, and sibling files.
 - **Statistics** shows usage counts, separate reported token counters, model shares, and linked session rankings by activity or known cost, with model filtering and a cost/context disclosure. Unpriced records are marked unknown, partial costs are subtotals, and overlapping input/cache counters are kept separate. Nightly checkpointed rollups supply rewound assistant turns, indexed tool-result source bytes, repeated complete tool calls, and tool calls per assistant turn without scanning transcript blocks on page load.
@@ -42,8 +42,8 @@ Requires Node.js >=22.13, npm, and Chromium.
 
 ```bash
 npm --prefix hub ci
-npx playwright install --with-deps chromium   # Linux (omit --with-deps on Windows)
-npm --prefix hub run dev:up                   # Isolated loopback hub; Ctrl+C to stop
+npx --prefix hub playwright install --with-deps chromium   # Linux (omit --with-deps on Windows)
+npm --prefix hub run dev:up                                # Isolated loopback hub; Ctrl+C to stop
 ```
 
 Local development needs no Wrangler scopes and no Cloudflare login. Use `npm --prefix hub run dev:reset` only after stopping `dev:up`.
@@ -135,5 +135,5 @@ See [docs/operations.md](docs/operations.md#heartbeat-delivery) for collector he
 
 - R2 is truth. The D1 catalog and search shards are derived and rebuildable from raw files.
 - Never delete. Local GC or file deletion on a machine never propagates to the hub.
-- Capture all, exclude explicitly. Scan the full `~/.claude` and `~/.codex` trees, plus OMP sessions and managed/memory skills, minus credentials and caches.
+- Capture all, exclude explicitly. Scan the full `~/.claude` and `~/.codex` trees, Antigravity (`agy`) sessions, and OMP sessions and managed/memory skills, minus credentials and caches.
 - Zero secrets where possible. TPM-bound keys on machines, OIDC federation to Azure, and no encryption at rest by design so search stays fast.
