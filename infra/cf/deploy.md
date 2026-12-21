@@ -381,7 +381,7 @@ wc -l /tmp/db-full-failed-keys.txt
 A parse error is terminal (the queue does not retry it and the collector does not re-upload an
 unchanged file), so re-enqueue each one through the existing admin reindex, using its exact
 `r2_key` as the prefix. Use the current admin machine certificate against the API host; `ADMIN_CERT`/
-`ADMIN_KEY` as in the README's reindex example (or the equivalent TPM-backed client invocation):
+`ADMIN_KEY` as in the [reindex example](../../docs/operations.md#reindex-sessions-overlapping-a-date-range) (or the equivalent TPM-backed client invocation):
 
 ```bash
 API=https://api.sessions.pedrovc.com.br
@@ -419,8 +419,7 @@ curl --fail-with-body --silent --show-error --cert "$ADMIN_CERT" --key "$ADMIN_K
   | jq '{status, result}'
 ```
 
-Poll the rollup job until `status` is `complete`, `partial`, or `failed` (see "Run a bounded
-session-rollup pass" in the README for the `maxPages`/`maxBlocks`/`pageSize`/`pagePauseMs` options,
+Poll the rollup job until `status` is `complete`, `partial`, or `failed` (see [Run a bounded session-rollup pass](../../docs/operations.md#run-a-bounded-session-rollup-pass) for the `maxPages`/`maxBlocks`/`pageSize`/`pagePauseMs` options,
 their ranges, and the per-page `hub.session_rollup.page` timings), and submit another job while
 `result.remaining` is `pending`. If D1 reports `D1 DB is overloaded`, resubmit with fewer pages, a
 smaller `pageSize`, or a longer `pagePauseMs`, and use the page lines' `read_ms`/`usage_ms`/
