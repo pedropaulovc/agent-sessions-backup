@@ -1,5 +1,5 @@
 // Fires when any D1 database approaches its 10 GB hard cap (warning at 7 GiB)
-// or when that database's size probe fails.
+// or when that database's size probe fails twice in a row.
 //
 // The */15 watchdog emits one gauge per database:
 //   { event: "hub.d1.db_size_bytes", database: "main" | "IDX00" | ..., bytes: <n> }
@@ -7,8 +7,18 @@
 // full or unreadable sibling. Workers observability exports the JSON to OTelLogs.
 // Historical events without database identify the pre-sharding main database.
 //
-// A 1h window comfortably contains a watchdog emission (it runs every 15 min);
-// Take each database's most recent gauge within the window.
+// One failed probe is noise: at 2026-12-23 11:30:24 UTC a lone `D1_ERROR:
+// internal error` on `main` (2.7 GB) fired this rule because it was evaluated
+// 30s later. So a failed gauge only counts when it is the database's newest and
+// the one before it failed too; every other failed gauge is dropped. A database
+// whose newest probe alone failed is judged on its last good size, so one
+// failure neither fires for a small database nor clears the warning for one
+// already over 7 GiB.
+//
+// A 1h window holds about four */15 gauges per database, enough for the
+// two-in-a-row check. The telemetry gateway may deliver a batch twice, so repeats
+// of the same gauge are collapsed first and one failure can't pair with itself.
+// After the drop, take each database's most recent gauge.
 // No pipeline-silent sentinel is needed here: total telemetry silence is already
 // covered by missed-heartbeat.kql's __pipeline_silent__ row.
 
@@ -16,13 +26,20 @@
 // first OTLP log lands) degrades to empty instead of erroring the whole rule —
 // see missed-heartbeat.kql's "Missing-table guard" note for the full rationale.
 let otel = union isfuzzy=true
-    (datatable(TimeGenerated:datetime, Body:string)[]),
-    (OTelLogs | project TimeGenerated, Body);
+    (datatable(TimeGenerated:datetime, Body:string, ServiceName:string)[]),
+    (OTelLogs | project TimeGenerated, Body, ServiceName);
 otel
 | where TimeGenerated > ago(1h)
+| where ServiceName == 'sessions-hub'
 | extend body = todynamic(Body)
 | where body.event == "hub.d1.db_size_bytes"
 | extend bytes = tolong(body.bytes), database = iff(isempty(tostring(body.database)), "main", tostring(body.database))
+| where isnotnull(bytes)
+| distinct database, TimeGenerated, bytes
+| order by database asc, TimeGenerated desc
+| extend newest = prev(database) != database,
+    older_bytes = iff(next(database) == database, next(bytes), long(null))
+| where bytes >= 0 or (newest and older_bytes < 0)
 | summarize arg_max(TimeGenerated, bytes) by database
 | where bytes < 0 or bytes > 7 * 1024 * 1024 * 1024
 | project TimeGenerated, database, bytes
