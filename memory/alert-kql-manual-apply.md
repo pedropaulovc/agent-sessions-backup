@@ -272,6 +272,8 @@ These synthetic scenarios are to execute, not claims of already-executed validat
 For the collector-errors query, replace only its `let otel = union ...;` declaration
 with the first fixture below; it should emit exactly four rows for `persistent_file`,
 `persistent_check`, `exact_boundary`, and `persistent_cadence`, each with its latest full message.
+For the d1-size query, replace the same declaration with the d1-size fixture; it should emit
+exactly the four rows listed there.
 For the session-rollup queries, replace the same declaration with the second fixture
 and set `scenario` to each table value. The rollup errors query should emit one row
 for partial, failed, page_failed, and delivery_failed; the missing query should emit
@@ -346,6 +348,33 @@ let otel = union
     Body = tostring(bag_pack("event", "collector.event", "machine", machine,
         "payload", bag_pack("level", "error", "store", store, "code", code, "message", message)))
 | project TimeGenerated, Body;
+```
+
+#### D1-size failed-probe control
+
+A failed probe (`bytes=-1`) should alert only when a database's two newest gauges both
+failed. The source query should emit exactly `two_failed` and `over_limit_two_failed` with
+`bytes=-1`, and `over_limit` and `over_limit_one_failed` with 8589934592 (8 GiB, the last
+good size). `one_failed` is the 2026-12-23 false alarm. `lone_a` and `lone_b` sort next to
+each other with one failed gauge each, so a pair must not form across databases.
+
+```kusto
+let otel = datatable(age:timespan, database:string, bytes:long)
+[
+  46m, "healthy", 2699288576, 31m, "healthy", 2699288576, 16m, "healthy", 2699288576, 1m, "healthy", 2699288576,
+  46m, "one_failed", 2699288576, 31m, "one_failed", 2699288576, 16m, "one_failed", 2699288576, 1m, "one_failed", -1,
+  46m, "recovered", 2699288576, 31m, "recovered", -1, 16m, "recovered", -1, 1m, "recovered", 2699288576,
+  46m, "alternating", 2699288576, 31m, "alternating", -1, 16m, "alternating", 2699288576, 1m, "alternating", -1,
+  46m, "two_failed", 2699288576, 31m, "two_failed", 2699288576, 16m, "two_failed", -1, 1m, "two_failed", -1,
+  1m, "lone_a", -1,
+  1m, "lone_b", -1,
+  70m, "older_outside_window", -1, 1m, "older_outside_window", -1,
+  16m, "over_limit", 8589934592, 1m, "over_limit", 8589934592,
+  16m, "over_limit_one_failed", 8589934592, 1m, "over_limit_one_failed", -1,
+  31m, "over_limit_two_failed", 8589934592, 16m, "over_limit_two_failed", -1, 1m, "over_limit_two_failed", -1
+]
+| project TimeGenerated = now() - age,
+    Body = tostring(bag_pack("event", "hub.d1.db_size_bytes", "database", database, "bytes", bytes));
 ```
 
 #### Session-rollup controls
