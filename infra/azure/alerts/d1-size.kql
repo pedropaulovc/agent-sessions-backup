@@ -16,7 +16,9 @@
 // already over 7 GiB.
 //
 // A 1h window holds about four */15 gauges per database, enough for the
-// two-in-a-row check. After the drop, take each database's most recent gauge.
+// two-in-a-row check. The telemetry gateway may deliver a batch twice, so repeats
+// of the same gauge are collapsed first and one failure can't pair with itself.
+// After the drop, take each database's most recent gauge.
 // No pipeline-silent sentinel is needed here: total telemetry silence is already
 // covered by missed-heartbeat.kql's __pipeline_silent__ row.
 
@@ -24,14 +26,16 @@
 // first OTLP log lands) degrades to empty instead of erroring the whole rule —
 // see missed-heartbeat.kql's "Missing-table guard" note for the full rationale.
 let otel = union isfuzzy=true
-    (datatable(TimeGenerated:datetime, Body:string)[]),
-    (OTelLogs | project TimeGenerated, Body);
+    (datatable(TimeGenerated:datetime, Body:string, ServiceName:string)[]),
+    (OTelLogs | project TimeGenerated, Body, ServiceName);
 otel
 | where TimeGenerated > ago(1h)
+| where ServiceName == 'sessions-hub'
 | extend body = todynamic(Body)
 | where body.event == "hub.d1.db_size_bytes"
 | extend bytes = tolong(body.bytes), database = iff(isempty(tostring(body.database)), "main", tostring(body.database))
-| project database, TimeGenerated, bytes
+| where isnotnull(bytes)
+| distinct database, TimeGenerated, bytes
 | order by database asc, TimeGenerated desc
 | extend newest = prev(database) != database,
     older_bytes = iff(next(database) == database, next(bytes), long(null))

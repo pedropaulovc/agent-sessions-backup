@@ -273,8 +273,8 @@ For the collector-errors query, replace only its `let otel = union ...;` declara
 with the first fixture below; it should emit exactly four rows for `persistent_file`,
 `persistent_check`, `exact_boundary`, and `persistent_cadence`, each with its latest full message.
 For the d1-size query, replace the same declaration with the d1-size fixture; it should emit
-exactly the four rows listed there.
-For the session-rollup queries, replace the same declaration with the second fixture
+exactly the five rows listed there.
+For the session-rollup queries, replace the same declaration with the session-rollup fixture
 and set `scenario` to each table value. The rollup errors query should emit one row
 for partial, failed, page_failed, and delivery_failed; the missing query should emit
 one row for failed, page_failed, delivery_failed, missing, stale, foreign, and
@@ -353,10 +353,12 @@ let otel = union
 #### D1-size failed-probe control
 
 A failed probe (`bytes=-1`) should alert only when a database's two newest gauges both
-failed. The source query should emit exactly `two_failed` and `over_limit_two_failed` with
-`bytes=-1`, and `over_limit` and `over_limit_one_failed` with 8589934592 (8 GiB, the last
-good size). `one_failed` is the 2026-12-23 false alarm. `lone_a` and `lone_b` sort next to
+failed. The source query should emit exactly `two_failed`, `over_limit_two_failed` and
+`null_between` with `bytes=-1`, and `over_limit` and `over_limit_one_failed` with
+8589934592 (8 GiB, the last good size). `one_failed` is the 2026-12-23 false alarm. `lone_a` and `lone_b` sort next to
 each other with one failed gauge each, so a pair must not form across databases.
+`redelivered` is one failed gauge delivered twice by the gateway, `null_between` has an
+unreadable gauge between two failures, and `foreign_service` comes from another Worker.
 
 ```kusto
 let otel = datatable(age:timespan, database:string, bytes:long)
@@ -371,9 +373,13 @@ let otel = datatable(age:timespan, database:string, bytes:long)
   70m, "older_outside_window", -1, 1m, "older_outside_window", -1,
   16m, "over_limit", 8589934592, 1m, "over_limit", 8589934592,
   16m, "over_limit_one_failed", 8589934592, 1m, "over_limit_one_failed", -1,
-  31m, "over_limit_two_failed", 8589934592, 16m, "over_limit_two_failed", -1, 1m, "over_limit_two_failed", -1
+  31m, "over_limit_two_failed", 8589934592, 16m, "over_limit_two_failed", -1, 1m, "over_limit_two_failed", -1,
+  16m, "redelivered", 2699288576, 1m, "redelivered", -1, 1m, "redelivered", -1,
+  31m, "null_between", -1, 16m, "null_between", long(null), 1m, "null_between", -1,
+  16m, "foreign_service", -1, 1m, "foreign_service", -1
 ]
 | project TimeGenerated = now() - age,
+    ServiceName = iff(database == "foreign_service", "sessions-hub-preview", "sessions-hub"),
     Body = tostring(bag_pack("event", "hub.d1.db_size_bytes", "database", database, "bytes", bytes));
 ```
 
