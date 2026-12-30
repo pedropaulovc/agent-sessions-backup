@@ -4,10 +4,11 @@
 // Active hours, not wall-clock hours, because machines sleep. A wall-clock check
 // resolves on every sleep and fires again hours after every wake: between Dec 1
 // and Dec 29 2026 that turned two causes into 15 emails. A sleeping machine now
-// keeps its alert as it was, and the alert resolves after the first active hour
-// without the error. An hour with one heartbeat and no error proves nothing (the
-// machine was waking or going to sleep), so it is skipped; collectors report
-// about four times an hour. An alert also resolves once the machine has been
+// keeps its alert as it was, and the alert resolves once an active hour passes
+// without the error. An hour with a single collector run and no error proves
+// nothing (the machine was waking or going to sleep), so it is skipped;
+// collectors run about four times an hour. One run can send several heartbeats
+// at once, so runs are counted as distinct 5-minute bins. An alert also resolves once the machine has been
 // silent for most of the 48h window; missed-heartbeat.kql takes over at 72h.
 //
 // Buffered heartbeat events arrive together, in one hour bin, so a drained
@@ -15,15 +16,15 @@
 //
 // Identity is machine/store/reason plus a stable message target. Runs of 8+ hex
 // digits in the target become `*`, so a temp file that gets a new random name on
-// every restart (.codex-provisioning-<hex>.guard) stays one failure. Sessions
-// that fail in turn collapse the same way, and a store in which some session
-// fails every hour is a persistent failure too.
+// every restart (.codex-provisioning-<hex>.guard) stays one failure. Session
+// files keep their timestamp, so different sessions that each fail once stay
+// separate and quiet.
 //
 // provision.sh splits this alert by machine and reason: each pair fires and
-// resolves on its own and is named in the email. `file_too_large` is separate
-// from other upload failures because it lasts until someone deletes the file,
-// and would otherwise keep every later upload failure on that machine silent.
-// A second oversized file on the same machine does not send a second email.
+// resolves on its own and is named in the email. While one is firing, another
+// failure with the same machine and reason sends no second email. `file_too_large`
+// is therefore separate from other upload failures: it lasts until someone deletes
+// the file, and would keep every other upload failure on that machine silent.
 //
 // This does NOT catch sessions-telemetry-gateway's own upstream-forward
 // failures (see the `collector.event`/level=error log line in
@@ -66,7 +67,7 @@ let events = materialize(otel
     | extend event = tostring(body.event), machine = tostring(body.machine), hour = bin(TimeGenerated, 1h)
     | where event in ("hub.heartbeat", "collector.event"));
 let activity = events
-    | summarize heartbeats = countif(event == "hub.heartbeat") by machine, hour;
+    | summarize runs = dcountif(bin(TimeGenerated, 5m), event == "hub.heartbeat") by machine, hour;
 let errors = events
     | where event == "collector.event" and body.payload.level == "error"
     | extend store = tostring(body.payload.store), code = tostring(body.payload.code), message = tostring(body.payload.message)
@@ -81,7 +82,7 @@ errors
 | join kind=inner activity on machine
 | join kind=leftouter errors on machine, store, reason, target, hour
 | extend failed = isnotnull(error_at)
-| where failed or (heartbeats >= 2 and hour < bin(asof, 1h))
+| where failed or (runs >= 2 and hour < bin(asof, 1h))
 // Newest hour first: `clean_hours` counts the hours without the error seen so far,
 // so the rows at 0 are the unbroken run that reaches the present.
 | order by machine asc, store asc, reason asc, target asc, hour desc

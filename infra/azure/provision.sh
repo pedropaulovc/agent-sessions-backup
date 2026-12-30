@@ -430,6 +430,15 @@ for kql_file in "$REPO_ROOT"/infra/azure/alerts/*.kql; do
         joiner="and"
     done
 
+    query_range=""
+    case "$base_name" in
+        collector-errors) query_range="P2D" ;;
+        d1-size-forecast) query_range="P2D" ;;
+        session-rollup-errors) query_range="PT1H" ;;
+        session-rollup-missing) query_range="P2D" ;;
+    esac
+    ALERT_URL="https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RG_NAME/providers/Microsoft.Insights/scheduledQueryRules/$alert_name?api-version=2021-08-01"
+
     # --skip-query-validation: this script can run before the gateway has ever
     # forwarded any OTLP data, so the workspace may have no OTelLogs table yet
     # (and infra/azure/alerts/*.kql's own header comments flag the table/
@@ -461,6 +470,11 @@ for kql_file in "$REPO_ROOT"/infra/azure/alerts/*.kql; do
                 | (.n | tonumber) * (if .unit == "h" then 60 else 1 end);
             [($frequency | minutes), ($window | minutes)] | @tsv')
         if [ "$CURRENT_QUERY" != "$query" ] || [ "$CURRENT_TIMING" != "$EXPECTED_TIMING" ] || [ "$CURRENT_SEVERITY" != "$severity" ] || [ "$CURRENT_DIMENSIONS" != "$dimensions" ]; then
+            # Raise the query range first: Azure may refuse a window longer than it.
+            if [ -n "$query_range" ]; then
+                az rest --method patch --url "$ALERT_URL" --only-show-errors \
+                    --body "$(jq -n --arg duration "$query_range" '{properties: {overrideQueryTimeRange: $duration}}')" >/dev/null
+            fi
             az monitor scheduled-query update --name "$alert_name" --resource-group "$RG_NAME" \
                 --condition "$condition" \
                 --condition-query Placeholder_1="$query" \
@@ -477,15 +491,7 @@ for kql_file in "$REPO_ROOT"/infra/azure/alerts/*.kql; do
     # Reconcile long-query-range drift explicitly, including short overrides that
     # would otherwise truncate the collector persistence, rollup liveness, or D1
     # growth-forecast query.
-    query_range=""
-    case "$base_name" in
-        collector-errors) query_range="P2D" ;;
-        d1-size-forecast) query_range="P2D" ;;
-        session-rollup-errors) query_range="PT1H" ;;
-        session-rollup-missing) query_range="P2D" ;;
-    esac
     if [ -n "$query_range" ]; then
-        ALERT_URL="https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RG_NAME/providers/Microsoft.Insights/scheduledQueryRules/$alert_name?api-version=2021-08-01"
         EXPECTED_RANGE_MINUTES=$(jq -nr --arg duration "$query_range" "$ISO_DURATION_MINUTES \$duration | minutes")
         CURRENT_RANGE=$(az rest --method get --url "$ALERT_URL" --query properties.overrideQueryTimeRange -o json)
         CURRENT_RANGE_MINUTES=$(printf '%s' "$CURRENT_RANGE" | jq -r "$ISO_DURATION_MINUTES if . == null then -1 else minutes end")

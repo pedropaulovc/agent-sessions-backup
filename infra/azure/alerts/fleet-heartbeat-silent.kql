@@ -2,7 +2,8 @@
 // own watchdog is demonstrably alive (hub.watchdog.run beacons present), AND
 // either of these holds. The `reason` column, which provision.sh makes a
 // dimension of the alert, says which:
-//   hub_rejects_heartbeats: collectors did reach the hub, and it failed 3+ times.
+//   hub_rejects_heartbeats: collectors did reach the hub, and it failed them in
+//                           3+ different quarter hours.
 //   no_heartbeats_for_24h:  nothing reached the hub, for longer than a night.
 //
 // missed-heartbeat.kql keys on the watchdog's per-machine age gauge, read from
@@ -17,11 +18,14 @@
 // reaches the hub leaves a server span in OTelSpans (head_sampling_rate 1 in
 // hub/wrangler.jsonc), and one that throws has ResultCode 500. Only failed
 // requests count, not attempts: on wake, the span of a good heartbeat can land
-// before its log line.
+// before its log line. A collector retries a 5xx several times within seconds, so
+// quarter hours are counted, not requests: the four 500s of one run on 2026-12-02
+// would otherwise page if they came right after a night of sleep.
 //
 // What 24h is for: a failure in front of the Worker (client certificates, WAF,
-// DNS, the home network) leaves no span and looks like sleep. It pages after 24h,
-// from the youngest machine age on the watchdog gauge, instead of after 2h.
+// DNS, the home network) leaves no span and looks like sleep. So does a rejecting
+// hub while trace export is broken. These page after 24h, from the youngest
+// machine age on the watchdog gauge, instead of after 2h.
 //
 // The beacon guard hands total telemetry silence to missed-heartbeat.kql's
 // __pipeline_silent__ / __pipeline_gap__ legs: with no beacons this rule
@@ -32,8 +36,8 @@
 // 0; that state is owned by missed-heartbeat.kql's __roster_unavailable__ leg.
 //
 // Window 2h, evaluated every 15m (provision.sh) to match the watchdog cadence:
-// each machine heartbeats about every 15m, so a rejecting hub collects 3 failures
-// well inside the window. The alert is stateful, so the short cadence detects
+// each machine heartbeats about every 15m, so a rejecting hub fails 3 quarter
+// hours well inside the window. The alert is stateful, so the short cadence detects
 // sooner without repeat notifications. Missing tables degrade to empty.
 let asof = now();
 let logs = union isfuzzy=true
@@ -42,13 +46,13 @@ let logs = union isfuzzy=true
 let spans = union isfuzzy=true
     (datatable(TimeGenerated:datetime, Attributes:dynamic, ServiceName:string, Kind:string, ResultCode:string)[]),
     (OTelSpans | project TimeGenerated, Attributes, ServiceName, Kind, ResultCode);
-let rejected = toscalar(spans
+let failed_periods = toscalar(spans
     | where TimeGenerated between (asof - 2h .. asof)
     | where ServiceName == 'sessions-hub' and Kind == 'Server'
     | where tostring(Attributes['url.path']) == '/api/v1/heartbeat'
         and tostring(Attributes['http.request.method']) == 'POST'
     | where not(ResultCode startswith '2')
-    | count);
+    | summarize dcount(bin(TimeGenerated, 15m)));
 logs
 | where TimeGenerated between (asof - 2h .. asof)
 | where ServiceName == 'sessions-hub'
@@ -58,11 +62,11 @@ logs
 | summarize heartbeats = countif(event == "hub.heartbeat"),
     watchdog_runs = countif(event == "hub.watchdog.run" and toint(body.machine_count) > 0),
     last_watchdog_at = maxif(TimeGenerated, event == "hub.watchdog.run"),
-    youngest_age_hours = minif(tolong(body.age_seconds), event == "hub.machine.heartbeat_age") / 3600.0
+    youngest_age_hours = minif(tolong(body.age_seconds), event == "hub.machine.heartbeat_age" and TimeGenerated > asof - 30m) / 3600.0
 | where heartbeats == 0 and watchdog_runs > 0
-| extend rejected_heartbeats = rejected
+| extend rejected_periods = failed_periods
 | extend reason = case(
-    rejected_heartbeats >= 3, "hub_rejects_heartbeats",
+    rejected_periods >= 3, "hub_rejects_heartbeats",
     youngest_age_hours > 24, "no_heartbeats_for_24h",
     "")
 | where isnotempty(reason)

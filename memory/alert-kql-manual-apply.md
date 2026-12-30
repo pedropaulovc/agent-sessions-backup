@@ -56,14 +56,15 @@ set -euo pipefail
 SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
 RULE_NAME=agent-backup-collector-errors
 QUERY="$(cat infra/azure/alerts/collector-errors.kql)"
+# The query range goes first: Azure may refuse a window longer than it.
+RULE_URL="https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/resourceGroups/rg-agent-backup/providers/Microsoft.Insights/scheduledQueryRules/$RULE_NAME?api-version=2021-08-01"
+az rest --method patch --subscription "$SUBSCRIPTION_ID" --url "$RULE_URL" \
+  --body '{"properties":{"overrideQueryTimeRange":"P2D"}}'
 az monitor scheduled-query update --subscription "$SUBSCRIPTION_ID" \
   --name "$RULE_NAME" --resource-group rg-agent-backup \
   --condition "count 'Placeholder_1' > 0 where machine includes * and reason includes *" \
   --condition-query Placeholder_1="$QUERY" \
   --evaluation-frequency 1h --window-size 48h --skip-query-validation true
-RULE_URL="https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/resourceGroups/rg-agent-backup/providers/Microsoft.Insights/scheduledQueryRules/$RULE_NAME?api-version=2021-08-01"
-az rest --method patch --subscription "$SUBSCRIPTION_ID" --url "$RULE_URL" \
-  --body '{"properties":{"overrideQueryTimeRange":"P2D"}}'
 APPLIED_QUERY="$(az monitor scheduled-query show --subscription "$SUBSCRIPTION_ID" \
   --name "$RULE_NAME" --resource-group rg-agent-backup \
   --query 'criteria.allOf[0].query' -o tsv)"
@@ -219,8 +220,8 @@ grouped by machine/store/reason/stable target, is in each of the machine's last 
 active hours: UTC hour bins in which its heartbeats reached the hub. Hours asleep don't
 count either way, so a night of sleep neither resolves nor restarts the alert. Collector
 events have no source timestamp or explicit recovery event, so `TimeGenerated` is receipt
-time, and a buffered backlog lands in one hour bin. The alert resolves after one active hour
-without the failure. Provisioning reconciles the 1h frequency, 48h window, `P2D` query-range
+time, and a buffered backlog lands in one hour bin. The alert resolves once an active hour
+passes without the failure. Provisioning reconciles the 1h frequency, 48h window, `P2D` query-range
 override, and the `machine` and `reason` dimensions.
 
 The missing rule uses the supported 48h scan window with hourly evaluation; KQL
@@ -318,7 +319,7 @@ let otel = datatable(machine:string, pattern:string)
 | where iff(heartbeat, part < iff(state == "1", 1, 4), state !in (".", "1") and part < iff(state == "B", 14, 8))
 | extend file = case(state == "N", strcat("temp-", substring(hash_md5(tostring(hour)), 0, 16), ".guard"), state == "F", "other.jsonl", "file.jsonl")
 | extend message = strcat(file, iff(state == "O", ": multipart failed: file of 6000000000 bytes exceeds the 5368709120-byte R2 single-put finalize limit; not uploaded", ": read failed"))
-| project TimeGenerated = hour + part * 1ms, Body = tostring(iff(heartbeat,
+| project TimeGenerated = hour + iff(heartbeat, part * 5m, part * 1ms), Body = tostring(iff(heartbeat,
     bag_pack("event", "hub.heartbeat", "machine", machine),
     bag_pack("event", "collector.event", "machine", machine,
         "payload", bag_pack("level", "error", "store", "codex", "code", "upload_failed", "message", message))));
@@ -326,28 +327,31 @@ let otel = datatable(machine:string, pattern:string)
 
 #### Fleet-heartbeat-silent control
 
-Each scenario is one 2h window with an event of each kind every 15 minutes. `d1_full` has the
+Each scenario is one 2h window with an event of each kind every 15 minutes, except that
+`request_gap` spaces the requests. `d1_full` has the
 shape of the 2026-11-12 outage and should give `hub_rejects_heartbeats`, as should `forbidden`.
 `blocked_at_edge` should give `no_heartbeats_for_24h`. The others should give no row: `asleep`
-is a night, `partly_failing` still accepts heartbeats, `waking` has good spans whose log lines
+is a night, `one_run_retried` is a single collector run right after it that got four 500s in
+12 seconds, `partly_failing` still accepts heartbeats, `waking` has good spans whose log lines
 have not landed yet, and `pipeline_silent` belongs to missed-heartbeat.
 
 ```kusto
 let scenario = "d1_full";
-let shape = datatable(name:string, youngest_age_s:long, requests:int, status:string, heartbeats:int, beacons:int)
+let shape = datatable(name:string, youngest_age_s:long, requests:int, status:string, request_gap:timespan, heartbeats:int, beacons:int)
 [
-  "d1_full", 7200, 7, "500", 0, 7,
-  "forbidden", 7200, 7, "403", 0, 7,
-  "blocked_at_edge", 90000, 0, "", 0, 7,
-  "asleep", 43920, 0, "", 0, 7,
-  "partly_failing", 700, 5, "500", 2, 7,
-  "waking", 28800, 3, "200", 0, 7,
-  "pipeline_silent", 90000, 7, "500", 0, 0
+  "d1_full", 7200, 7, "500", 15m, 0, 7,
+  "forbidden", 7200, 7, "403", 15m, 0, 7,
+  "blocked_at_edge", 90000, 0, "", 15m, 0, 7,
+  "asleep", 43920, 0, "", 15m, 0, 7,
+  "one_run_retried", 28800, 4, "500", 4s, 0, 7,
+  "partly_failing", 700, 5, "500", 15m, 2, 7,
+  "waking", 28800, 3, "200", 15m, 0, 7,
+  "pipeline_silent", 90000, 7, "500", 15m, 0, 0
 ]
 | where name == scenario
 | extend i = range(1, 7)
 | mv-expand i to typeof(int)
-| extend TimeGenerated = now() - i * 15m, ServiceName = "sessions-hub";
+| extend TimeGenerated = now() - i * 15m + 1m, ServiceName = "sessions-hub";
 let logs = shape
 | extend Body = pack_array(
     iff(i <= beacons, '{"event":"hub.watchdog.run","machine_count":4,"roster_ok":true}', ""),
@@ -358,7 +362,7 @@ let logs = shape
 | where isnotempty(Body);
 let spans = shape
 | where i <= requests
-| extend Kind = "Server", ResultCode = status,
+| extend TimeGenerated = now() - i * request_gap, Kind = "Server", ResultCode = status,
     Attributes = dynamic({"url.path":"/api/v1/heartbeat","http.request.method":"POST"});
 ```
 
