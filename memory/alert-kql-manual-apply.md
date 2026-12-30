@@ -329,7 +329,8 @@ let otel = datatable(machine:string, pattern:string)
 
 Each scenario is one 2h window with an event of each kind every 15 minutes, except that
 `request_gap` spaces the requests. `d1_full` has the
-shape of the 2026-11-12 outage and should give `hub_rejects_heartbeats`, as should `forbidden`.
+shape of the 2026-11-12 outage and should give `hub_rejects_heartbeats`, as should `forbidden`
+and `long_failing_runs`, whose runs retry uploads and have not reached their heartbeat.
 `blocked_at_edge` should give `no_heartbeats_for_24h`. The others should give no row: `asleep`
 is a night, `one_run_retried` is a single collector run right after it that got four 500s in
 12 seconds, `partly_failing` still accepts heartbeats, `waking` has good spans whose log lines
@@ -337,16 +338,17 @@ have not landed yet, and `pipeline_silent` belongs to missed-heartbeat.
 
 ```kusto
 let scenario = "d1_full";
-let shape = datatable(name:string, youngest_age_s:long, requests:int, status:string, request_gap:timespan, heartbeats:int, beacons:int)
+let shape = datatable(name:string, youngest_age_s:long, requests:int, path:string, status:string, request_gap:timespan, heartbeats:int, beacons:int)
 [
-  "d1_full", 7200, 7, "500", 15m, 0, 7,
-  "forbidden", 7200, 7, "403", 15m, 0, 7,
-  "blocked_at_edge", 90000, 0, "", 15m, 0, 7,
-  "asleep", 43920, 0, "", 15m, 0, 7,
-  "one_run_retried", 28800, 4, "500", 4s, 0, 7,
-  "partly_failing", 700, 5, "500", 15m, 2, 7,
-  "waking", 28800, 3, "200", 15m, 0, 7,
-  "pipeline_silent", 90000, 7, "500", 15m, 0, 0
+  "d1_full", 7200, 7, "/api/v1/heartbeat", "500", 15m, 0, 7,
+  "forbidden", 7200, 7, "/api/v1/heartbeat", "403", 15m, 0, 7,
+  "blocked_at_edge", 90000, 0, "/api/v1/heartbeat", "", 15m, 0, 7,
+  "asleep", 43920, 0, "/api/v1/heartbeat", "", 15m, 0, 7,
+  "one_run_retried", 28800, 4, "/api/v1/heartbeat", "500", 4s, 0, 7,
+  "long_failing_runs", 7200, 7, "/api/v1/files/content", "500", 15m, 0, 7,
+  "partly_failing", 700, 5, "/api/v1/heartbeat", "500", 15m, 2, 7,
+  "waking", 28800, 3, "/api/v1/heartbeat", "200", 15m, 0, 7,
+  "pipeline_silent", 90000, 7, "/api/v1/heartbeat", "500", 15m, 0, 0
 ]
 | where name == scenario
 | extend i = range(1, 7)
@@ -363,7 +365,7 @@ let logs = shape
 let spans = shape
 | where i <= requests
 | extend TimeGenerated = now() - i * request_gap, Kind = "Server", ResultCode = status,
-    Attributes = dynamic({"url.path":"/api/v1/heartbeat","http.request.method":"POST"});
+    Attributes = bag_pack("url.path", path);
 ```
 
 #### D1-size failed-probe control

@@ -16,8 +16,8 @@
 //
 // Identity is machine/store/reason plus a stable message target. Runs of 8+ hex
 // digits in the target become `*`, so a temp file that gets a new random name on
-// every restart (.codex-provisioning-<hex>.guard) stays one failure. Session
-// files keep their timestamp, so different sessions that each fail once stay
+// every restart (.codex-provisioning-<hex>.guard) stays one failure. The rest
+// of the name still counts, so different sessions that each fail once stay
 // separate and quiet.
 //
 // provision.sh splits this alert by machine and reason: each pair fires and

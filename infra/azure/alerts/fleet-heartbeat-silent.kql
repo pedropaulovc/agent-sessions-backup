@@ -2,8 +2,8 @@
 // own watchdog is demonstrably alive (hub.watchdog.run beacons present), AND
 // either of these holds. The `reason` column, which provision.sh makes a
 // dimension of the alert, says which:
-//   hub_rejects_heartbeats: collectors did reach the hub, and it failed them in
-//                           3+ different quarter hours.
+//   hub_rejects_heartbeats: collectors did reach the hub, and it failed their
+//                           heartbeats or uploads in 3+ different quarter hours.
 //   no_heartbeats_for_24h:  nothing reached the hub, for longer than a night.
 //
 // missed-heartbeat.kql keys on the watchdog's per-machine age gauge, read from
@@ -20,7 +20,10 @@
 // requests count, not attempts: on wake, the span of a good heartbeat can land
 // before its log line. A collector retries a 5xx several times within seconds, so
 // quarter hours are counted, not requests: the four 500s of one run on 2026-12-02
-// would otherwise page if they came right after a night of sleep.
+// would otherwise page if they came right after a night of sleep. Failed uploads
+// count too, because a run sends its one heartbeat last: with many files to retry,
+// it can take over an hour to get there. Other paths don't: internet scanners probe
+// /api/v1/ and get 401s.
 //
 // What 24h is for: a failure in front of the Worker (client certificates, WAF,
 // DNS, the home network) leaves no span and looks like sleep. So does a rejecting
@@ -36,8 +39,8 @@
 // 0; that state is owned by missed-heartbeat.kql's __roster_unavailable__ leg.
 //
 // Window 2h, evaluated every 15m (provision.sh) to match the watchdog cadence:
-// each machine heartbeats about every 15m, so a rejecting hub fails 3 quarter
-// hours well inside the window. The alert is stateful, so the short cadence detects
+// each machine runs about every 15m, so a rejecting hub fails 3 quarter hours
+// inside the window. The alert is stateful, so the short cadence detects
 // sooner without repeat notifications. Missing tables degrade to empty.
 let asof = now();
 let logs = union isfuzzy=true
@@ -49,9 +52,9 @@ let spans = union isfuzzy=true
 let failed_periods = toscalar(spans
     | where TimeGenerated between (asof - 2h .. asof)
     | where ServiceName == 'sessions-hub' and Kind == 'Server'
-    | where tostring(Attributes['url.path']) == '/api/v1/heartbeat'
-        and tostring(Attributes['http.request.method']) == 'POST'
-    | where not(ResultCode startswith '2')
+    | extend path = tostring(Attributes['url.path'])
+    | where (path == '/api/v1/heartbeat' and not(ResultCode startswith '2'))
+        or (path startswith '/api/v1/files' and ResultCode startswith '5')
     | summarize dcount(bin(TimeGenerated, 15m)));
 logs
 | where TimeGenerated between (asof - 2h .. asof)
