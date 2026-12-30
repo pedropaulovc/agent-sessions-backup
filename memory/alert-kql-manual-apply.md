@@ -35,7 +35,10 @@ role assignments, action groups):
 infra/azure/provision.sh <issuer-url>
 ```
 
-**Or apply ONE alert surgically** when its timing and query range are unchanged:
+**Or apply ONE alert surgically** when its timing and query range are unchanged. `--condition`
+replaces the dimensions too, so a rule listed in `alert_dimensions_for()` needs them spelled out, e.g.
+`"count 'Placeholder_1' > 0 where machine includes *"` for `missed-heartbeat`. Leaving them out turns
+the rule back into a single alert that hides every later failure while the first one lasts:
 ```bash
 az monitor scheduled-query update \
   --name agent-backup-<base> --resource-group rg-agent-backup \
@@ -45,8 +48,8 @@ az monitor scheduled-query update \
 ```
 
 For `collector-errors`, apply the KQL and timing together; a query-only update would
-leave its one-hour range too short for the six-hour check. KQL filters seven hours,
-while the supported 24h query window runs hourly with `overrideQueryTimeRange=P1D`:
+leave its range too short for the check of a machine's last seven active hours. KQL filters
+48 hours, so the rule runs hourly with a 48h window and `overrideQueryTimeRange=P2D`:
 
 ```bash
 set -euo pipefail
@@ -55,12 +58,12 @@ RULE_NAME=agent-backup-collector-errors
 QUERY="$(cat infra/azure/alerts/collector-errors.kql)"
 az monitor scheduled-query update --subscription "$SUBSCRIPTION_ID" \
   --name "$RULE_NAME" --resource-group rg-agent-backup \
-  --condition "count 'Placeholder_1' > 0" \
+  --condition "count 'Placeholder_1' > 0 where machine includes * and reason includes *" \
   --condition-query Placeholder_1="$QUERY" \
-  --evaluation-frequency 1h --window-size 24h --skip-query-validation true
+  --evaluation-frequency 1h --window-size 48h --skip-query-validation true
 RULE_URL="https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/resourceGroups/rg-agent-backup/providers/Microsoft.Insights/scheduledQueryRules/$RULE_NAME?api-version=2021-08-01"
 az rest --method patch --subscription "$SUBSCRIPTION_ID" --url "$RULE_URL" \
-  --body '{"properties":{"overrideQueryTimeRange":"P1D"}}'
+  --body '{"properties":{"overrideQueryTimeRange":"P2D"}}'
 APPLIED_QUERY="$(az monitor scheduled-query show --subscription "$SUBSCRIPTION_ID" \
   --name "$RULE_NAME" --resource-group rg-agent-backup \
   --query 'criteria.allOf[0].query' -o tsv)"
@@ -73,18 +76,18 @@ printf '%s' "$APPLIED_TIMING" | jq -e '
     capture("^P(?:(?<d>[0-9]+)D)?(?:T(?:(?<h>[0-9]+)H)?(?:(?<m>[0-9]+)M)?(?:(?<s>[0-9]+)S)?)?$")
     | ((.d // "0" | tonumber) * 1440 + (.h // "0" | tonumber) * 60
       + (.m // "0" | tonumber) + (.s // "0" | tonumber) / 60);
-  [.frequency, .window, .override] | map(minutes) == [60, 1440, 1440]
+  [.frequency, .window, .override] | map(minutes) == [60, 2880, 2880]
 '
 az monitor scheduled-query show --subscription "$SUBSCRIPTION_ID" \
   --name "$RULE_NAME" --resource-group rg-agent-backup \
   --query '{frequency:evaluationFrequency,window:windowSize,override:overrideQueryTimeRange}' -o json
 ```
-The command fails unless the deployed query matches the file and readback is 1h/24h/24h.
+The command fails unless the deployed query matches the file and readback is 1h/48h/48h.
 
 **Creating a NEW alert** needs `create`, not `update` (update fails on a nonexistent alert), and
 unlike update it needs the scope/location/severity/action-group too. Take the rule's window,
-frequency, and severity from `alert_window_for()`, `alert_frequency_for()`, and
-`alert_severity_for()` in provision.sh — never hardcode them (e.g. `d1-size-forecast` is 48h/1h,
+frequency, severity, and dimensions from `alert_window_for()`, `alert_frequency_for()`,
+`alert_severity_for()`, and `alert_dimensions_for()` in provision.sh — never hardcode them (e.g. `d1-size-forecast` is 48h/1h,
 `fleet-heartbeat-silent` 2h/15m, `d1-size-critical` 1h/15m Sev1, `d1-db-full-errors` 1h/15m Sev1):
 ```
 az monitor scheduled-query create --name agent-backup-<base> --resource-group rg-agent-backup \
@@ -96,7 +99,7 @@ az monitor scheduled-query create --name agent-backup-<base> --resource-group rg
   --action-groups "$(az monitor action-group show -g rg-agent-backup -n ag-pedro-email --query id -o tsv)" \
   --skip-query-validation true
 ```
-When provision.sh's query-range case lists the rule — `P1D` for `collector-errors` (see the
+When provision.sh's query-range case lists the rule — `P2D` for `collector-errors` (see the
 collector-specific procedure above), `P2D` for `d1-size-forecast` and `session-rollup-missing`,
 `PT1H` for `session-rollup-errors` — reconcile `overrideQueryTimeRange` with the `az rest` patch
 and readback in the rollup procedure below. A freshly created rule already queries its full
@@ -104,7 +107,7 @@ window (the range defaults to `--window-size`), so this is a no-op there; it gua
 rule against a pre-existing shorter override that would silently truncate the query.
 Register a new rule's window in `alert_window_for()` and, when different, its frequency in
 `alert_frequency_for()` and severity in `alert_severity_for()` in provision.sh; provisioning
-reconciles query, timing, severity, and query-range drift.
+reconciles query, timing, severity, dimension, and query-range drift.
 
 `<base>` = the .kql basename (e.g. `parse-errors` → alert `agent-backup-parse-errors`). The shared
 `count 'Placeholder_1' > 0` condition is generic across all alerts, so any summarize/threshold logic
@@ -211,20 +214,19 @@ az monitor scheduled-query show --subscription "$SUBSCRIPTION_ID" \
   --query '{enabled:enabled,frequency:evaluationFrequency,window:windowSize,override:overrideQueryTimeRange,criteria:criteria,actions:actions}' -o json
 ```
 
-The `collector-errors` KQL filters seven hours within Azure's supported 24h query
-window and evaluates hourly. It requires a six-hour first-to-last span with an error
-in every UTC hour bin, grouped by machine/store/code/stable target; the latest full
-message remains in the output. Collector events have no source timestamp or explicit
-recovery event, so `TimeGenerated` is receipt time. Requiring every hour prevents
-buffered heartbeat backlogs or separate error episodes from masquerading as six
-hours of continuous failure. The latest event must also be within one hour, which
-preserves normal auto-resolution. Provisioning reconciles the 1h frequency, 24h
-window, and `P1D` query-range override.
+The `collector-errors` KQL reads 48 hours and evaluates hourly. It fires when a failure,
+grouped by machine/store/reason/stable target, is in each of the machine's last seven
+active hours: UTC hour bins in which its heartbeats reached the hub. Hours asleep don't
+count either way, so a night of sleep neither resolves nor restarts the alert. Collector
+events have no source timestamp or explicit recovery event, so `TimeGenerated` is receipt
+time, and a buffered backlog lands in one hour bin. The alert resolves after one active hour
+without the failure. Provisioning reconciles the 1h frequency, 48h window, `P2D` query-range
+override, and the `machine` and `reason` dimensions.
 
 The missing rule uses the supported 48h scan window with hourly evaluation; KQL
 itself applies the exact 26h horizon. Do not change the frequency to 26h or shrink
 its window to 1h. Provisioning and the surgical commands explicitly reconcile
-`overrideQueryTimeRange` to `P2D` for missing completion, `P1D` for collector
+`overrideQueryTimeRange` to `P2D` for missing completion and collector
 errors, and `PT1H` for rollup errors (provisioning also reconciles `P2D` for
 `d1-size-forecast`), then fail on a readback mismatch (equivalent
 ISO duration spellings are accepted). This prevents a preexisting short override
@@ -270,8 +272,10 @@ error message, returned-pass counters and duration, retaining raw details.
 
 These synthetic scenarios are to execute, not claims of already-executed validation.
 For the collector-errors query, replace only its `let otel = union ...;` declaration
-with the first fixture below; it should emit exactly four rows for `persistent_file`,
-`persistent_check`, `exact_boundary`, and `persistent_cadence`, each with its latest full message.
+with the first fixture below; it should emit exactly one row for each machine whose name
+starts with `fires_`.
+For the fleet-heartbeat-silent query, replace its `let logs = ...;` and `let spans = ...;`
+declarations with the second fixture and set `scenario` to each table value.
 For the d1-size query, replace the same declaration with the d1-size fixture; it should emit
 exactly the five rows listed there.
 For the session-rollup queries, replace the same declaration with the session-rollup fixture
@@ -283,71 +287,79 @@ summary with an unknown trigger does not.
 
 #### Collector-errors persistence control
 
-The source query should emit only those four signatures, including an exact six-hour
-span and the 15-minute cadence case. The :58 anchor places two events in its first
-hour; measuring from the last one gives only 5h45 and would suppress the alert.
-A shorter span, missing hourly bin, buffered burst, or changed target must not emit.
+Each pattern is one machine, one character per hour, ending in the current hour. `E` is an
+active hour with the failure, `N` the same failure under a new random file name, `O` an
+oversized file, `F` a different file, `.` an active hour without a failure, `1` an hour with
+a single heartbeat and no failure, `B` seven failures in one hour, and `z` an hour asleep.
+`fires_oversized` should have the reason `file_too_large`, the other rows `upload_failed`.
 
 ```kusto
-let evaluationTime = bin(now(), 1h) + 58m;
-let cadence = range ageMinutes from 20 to 380 step 15
-| extend age = totimespan(strcat(tostring(ageMinutes), "m")),
-    machine = "persistent_cadence", store = "codex", code = "upload_failed",
-    message = "cadence.sock: HTTP 503"
-| project age, machine, store, code, message;
-let otel = union
-    (datatable(age:timespan, machine:string, store:string, code:string, message:string)
+let otel = datatable(machine:string, pattern:string)
 [
-  390m, "persistent_file", "codex", "upload_failed", "socket.sock: HTTP 500 old",
-  330m, "persistent_file", "codex", "upload_failed", "socket.sock: HTTP 502",
-  270m, "persistent_file", "codex", "upload_failed", "socket.sock: HTTP 503",
-  210m, "persistent_file", "codex", "upload_failed", "socket.sock: HTTP 504",
-  150m, "persistent_file", "codex", "upload_failed", "socket.sock: HTTP 500",
-  90m, "persistent_file", "codex", "upload_failed", "socket.sock: HTTP 502",
-  20m, "persistent_file", "codex", "upload_failed", "socket.sock: HTTP 503 latest",
-  380m, "exact_boundary", "codex", "upload_failed", "boundary.sock: HTTP 500",
-  320m, "exact_boundary", "codex", "upload_failed", "boundary.sock: HTTP 500",
-  260m, "exact_boundary", "codex", "upload_failed", "boundary.sock: HTTP 500",
-  200m, "exact_boundary", "codex", "upload_failed", "boundary.sock: HTTP 500",
-  140m, "exact_boundary", "codex", "upload_failed", "boundary.sock: HTTP 500",
-  80m, "exact_boundary", "codex", "upload_failed", "boundary.sock: HTTP 500",
-  20m, "exact_boundary", "codex", "upload_failed", "boundary.sock: HTTP 503 latest",
-  390m, "persistent_check", "codex", "check_failed", "files/check HTTP 500",
-  330m, "persistent_check", "codex", "check_failed", "files/check HTTP 502",
-  270m, "persistent_check", "codex", "check_failed", "files/check HTTP 503",
-  210m, "persistent_check", "codex", "check_failed", "files/check HTTP 504",
-  150m, "persistent_check", "codex", "check_failed", "files/check HTTP 500",
-  90m, "persistent_check", "codex", "check_failed", "files/check HTTP 502",
-  20m, "persistent_check", "codex", "check_failed", "files/check HTTP 503 latest",
-  390m, "missing_hour", "codex", "upload_failed", "gap.sock: HTTP 500",
-  330m, "missing_hour", "codex", "upload_failed", "gap.sock: HTTP 500",
-  270m, "missing_hour", "codex", "upload_failed", "gap.sock: HTTP 500",
-  150m, "missing_hour", "codex", "upload_failed", "gap.sock: HTTP 500",
-  90m, "missing_hour", "codex", "upload_failed", "gap.sock: HTTP 500",
-  20m, "missing_hour", "codex", "upload_failed", "gap.sock: HTTP 500",
-  390m, "buffered_burst", "codex", "upload_failed", "buffered.sock: HTTP 500",
-  20m, "buffered_burst", "codex", "upload_failed", "buffered.sock: HTTP 500",
-  390m, "changed_target", "codex", "upload_failed", "old.sock: HTTP 500",
-  330m, "changed_target", "codex", "upload_failed", "old.sock: HTTP 500",
-  270m, "changed_target", "codex", "upload_failed", "old.sock: HTTP 500",
-  210m, "changed_target", "codex", "upload_failed", "old.sock: HTTP 500",
-  150m, "changed_target", "codex", "upload_failed", "old.sock: HTTP 500",
-  90m, "changed_target", "codex", "upload_failed", "old.sock: HTTP 500",
-  20m, "changed_target", "codex", "upload_failed", "new.sock: HTTP 503",
-  359m, "short_span", "codex", "upload_failed", "short.sock: HTTP 500",
-  299m, "short_span", "codex", "upload_failed", "short.sock: HTTP 500",
-  239m, "short_span", "codex", "upload_failed", "short.sock: HTTP 500",
-  179m, "short_span", "codex", "upload_failed", "short.sock: HTTP 500",
-  119m, "short_span", "codex", "upload_failed", "short.sock: HTTP 500",
-  59m, "short_span", "codex", "upload_failed", "short.sock: HTTP 500",
-  10m, "short_span", "codex", "upload_failed", "short.sock: HTTP 500",
-  20m, "single", "codex", "upload_failed", "single.sock: HTTP 500"
-    ]),
-    cadence
-| extend TimeGenerated = evaluationTime - age,
-    Body = tostring(bag_pack("event", "collector.event", "machine", machine,
-        "payload", bag_pack("level", "error", "store", store, "code", code, "message", message)))
-| project TimeGenerated, Body;
+  "fires_persistent", "EEEEEEE",
+  "fires_across_sleep", "EEEEzzzzzzzzEEE",
+  "fires_while_asleep", "EEEEEEEzzzzzzzz",
+  "fires_across_waking_hour", "EEEEEE1zzzzE",
+  "fires_new_random_names", "NNNNNNN",
+  "fires_oversized", "OOOOOOO",
+  "quiet_six_hours", "EEEEEE",
+  "quiet_fixed", "EEEEEEEE..",
+  "quiet_clean_hour", "EEE.EEEE",
+  "quiet_changed_target", "EEEEEEF",
+  "quiet_burst", "zzzzzzB"
+]
+| extend hoursAgo = range(0, strlen(pattern) - 1)
+| mv-expand hoursAgo to typeof(int)
+| extend state = substring(pattern, strlen(pattern) - 1 - hoursAgo, 1), hour = bin(now(), 1h) - hoursAgo * 1h
+| where state != "z"
+| extend part = range(0, 13)
+| mv-expand part to typeof(int)
+| extend heartbeat = part < 7
+| where iff(heartbeat, part < iff(state == "1", 1, 4), state !in (".", "1") and part < iff(state == "B", 14, 8))
+| extend file = case(state == "N", strcat("temp-", substring(hash_md5(tostring(hour)), 0, 16), ".guard"), state == "F", "other.jsonl", "file.jsonl")
+| extend message = strcat(file, iff(state == "O", ": multipart failed: file of 6000000000 bytes exceeds the 5368709120-byte R2 single-put finalize limit; not uploaded", ": read failed"))
+| project TimeGenerated = hour + part * 1ms, Body = tostring(iff(heartbeat,
+    bag_pack("event", "hub.heartbeat", "machine", machine),
+    bag_pack("event", "collector.event", "machine", machine,
+        "payload", bag_pack("level", "error", "store", "codex", "code", "upload_failed", "message", message))));
+```
+
+#### Fleet-heartbeat-silent control
+
+Each scenario is one 2h window with an event of each kind every 15 minutes. `d1_full` has the
+shape of the 2026-11-12 outage and should give `hub_rejects_heartbeats`, as should `forbidden`.
+`blocked_at_edge` should give `no_heartbeats_for_24h`. The others should give no row: `asleep`
+is a night, `partly_failing` still accepts heartbeats, `waking` has good spans whose log lines
+have not landed yet, and `pipeline_silent` belongs to missed-heartbeat.
+
+```kusto
+let scenario = "d1_full";
+let shape = datatable(name:string, youngest_age_s:long, requests:int, status:string, heartbeats:int, beacons:int)
+[
+  "d1_full", 7200, 7, "500", 0, 7,
+  "forbidden", 7200, 7, "403", 0, 7,
+  "blocked_at_edge", 90000, 0, "", 0, 7,
+  "asleep", 43920, 0, "", 0, 7,
+  "partly_failing", 700, 5, "500", 2, 7,
+  "waking", 28800, 3, "200", 0, 7,
+  "pipeline_silent", 90000, 7, "500", 0, 0
+]
+| where name == scenario
+| extend i = range(1, 7)
+| mv-expand i to typeof(int)
+| extend TimeGenerated = now() - i * 15m, ServiceName = "sessions-hub";
+let logs = shape
+| extend Body = pack_array(
+    iff(i <= beacons, '{"event":"hub.watchdog.run","machine_count":4,"roster_ok":true}', ""),
+    iff(i <= beacons, strcat('{"event":"hub.machine.heartbeat_age","machine":"a","age_seconds":', youngest_age_s, "}"), ""),
+    iff(i <= beacons, '{"event":"hub.machine.heartbeat_age","machine":"retired","age_seconds":9101255}', ""),
+    iff(i <= heartbeats, '{"event":"hub.heartbeat","machine":"a"}', ""))
+| mv-expand Body to typeof(string)
+| where isnotempty(Body);
+let spans = shape
+| where i <= requests
+| extend Kind = "Server", ResultCode = status,
+    Attributes = dynamic({"url.path":"/api/v1/heartbeat","http.request.method":"POST"});
 ```
 
 #### D1-size failed-probe control

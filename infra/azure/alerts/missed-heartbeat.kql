@@ -48,6 +48,11 @@
 // that recovers before evaluation still left stale-machine monitoring blind for
 // that stretch, and arg_max on the latest beacon alone would erase it.
 //
+// provision.sh splits this rule by `machine`, so every machine and every synthetic
+// row below is an alert of its own. As one alert it fired on 2026-09-19 for a VM
+// that never came back and stayed fired: amet-windows silent for 74h (Dec 5-9), a
+// 90-minute watchdog gap and a silent laptop then sent nothing.
+//
 // The email's machine value says which case fired: a real machine_id (stale
 // collector), __pipeline_silent__ (telemetry pipeline down), or
 // __roster_unavailable__ (hub alive but can't read its machine table). NOTE: the

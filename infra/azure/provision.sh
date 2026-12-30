@@ -345,7 +345,7 @@ echo "=== Scheduled Query Alerts (from infra/azure/alerts/*.kql) ==="
 alert_window_for() {
     case "$1" in
         missed-heartbeat) echo "1h" ;;
-        collector-errors) echo "24h" ;;
+        collector-errors) echo "48h" ;;
         d1-size) echo "1h" ;;
         d1-size-critical) echo "1h" ;;
         d1-size-forecast) echo "48h" ;;
@@ -361,9 +361,9 @@ alert_window_for() {
     esac
 }
 
-# The collector KQL filters to 7h within Azure's 24h query range but still
-# evaluates hourly. Rollup liveness similarly scans 26h within a 48h window, and
-# the D1 growth forecast fits 48h of gauges hourly. Error scans (rollup errors,
+# The collector KQL needs 48h, so that a failure stays visible across a night of
+# sleep, but still evaluates hourly. Rollup liveness similarly scans 26h within a
+# 48h window, and the D1 growth forecast fits 48h of gauges hourly. Error scans (rollup errors,
 # D1 capacity errors) overlap to tolerate ingestion delay at evaluation
 # boundaries. The D1 critical size and fleet heartbeat silence rules evaluate at
 # the */15 watchdog cadence.
@@ -392,6 +392,20 @@ alert_severity_for() {
     esac
 }
 
+# Result columns that split a rule into separate alerts. Without one, a rule is a
+# single alert: while it is firing, nothing else it detects sends an email.
+# missed-heartbeat fired for one retired VM on 2026-09-19 and stayed fired, which
+# hid every machine that went silent after it. The split also puts the values in
+# the email. Only columns with a few values belong here: each one emails.
+alert_dimensions_for() {
+    case "$1" in
+        collector-errors) echo "machine reason" ;;
+        fleet-heartbeat-silent) echo "reason" ;;
+        missed-heartbeat) echo "machine" ;;
+        *) echo "" ;;
+    esac
+}
+
 # ARM can round-trip equivalent durations differently (P2D / PT48H).
 ISO_DURATION_MINUTES='
     def minutes:
@@ -407,7 +421,14 @@ for kql_file in "$REPO_ROOT"/infra/azure/alerts/*.kql; do
     window=$(alert_window_for "$base_name")
     frequency=$(alert_frequency_for "$base_name")
     severity=$(alert_severity_for "$base_name")
+    dimensions=$(alert_dimensions_for "$base_name")
     query=$(cat "$kql_file")
+    condition="count 'Placeholder_1' > 0"
+    joiner="where"
+    for dimension in $dimensions; do
+        condition="$condition $joiner $dimension includes *"
+        joiner="and"
+    done
 
     # --skip-query-validation: this script can run before the gateway has ever
     # forwarded any OTLP data, so the workspace may have no OTelLogs table yet
@@ -419,28 +440,29 @@ for kql_file in "$REPO_ROOT"/infra/azure/alerts/*.kql; do
     if ! az monitor scheduled-query show --name "$alert_name" --resource-group "$RG_NAME" --only-show-errors >/dev/null 2>&1; then
         az monitor scheduled-query create --name "$alert_name" --resource-group "$RG_NAME" \
             --scopes "$LAW_ID" --location "$LOCATION" \
-            --condition "count 'Placeholder_1' > 0" \
+            --condition "$condition" \
             --condition-query Placeholder_1="$query" \
             --description "agent-sessions-backup: $base_name (see infra/azure/alerts/$base_name.kql)" \
             --evaluation-frequency "$frequency" --window-size "$window" \
             --severity "$severity" --action-groups "$AG_ID" --skip-query-validation true --only-show-errors >/dev/null
         alert_action="created"
     else
-        # Reconcile query, timing, and severity drift. Normalize Azure ISO
-        # durations before comparing: 48h can round-trip as P2D rather than PT48H.
+        # Reconcile query, timing, severity, and dimension drift. Normalize Azure
+        # ISO durations before comparing: 48h can round-trip as P2D, not PT48H.
         CURRENT_RULE=$(az monitor scheduled-query show --name "$alert_name" --resource-group "$RG_NAME" -o json)
         CURRENT_QUERY=$(printf '%s' "$CURRENT_RULE" | jq -r '.criteria.allOf[0].query')
         CURRENT_TIMING=$(printf '%s' "$CURRENT_RULE" | jq -r "$ISO_DURATION_MINUTES
             [(.evaluationFrequency | minutes), (.windowSize | minutes)] | @tsv")
         CURRENT_SEVERITY=$(printf '%s' "$CURRENT_RULE" | jq -r '.severity')
+        CURRENT_DIMENSIONS=$(printf '%s' "$CURRENT_RULE" | jq -r '[.criteria.allOf[0].dimensions[]?.name] | join(" ")')
         EXPECTED_TIMING=$(jq -nr --arg frequency "$frequency" --arg window "$window" '
             def minutes:
                 capture("^(?<n>[0-9]+)(?<unit>[hm])$")
                 | (.n | tonumber) * (if .unit == "h" then 60 else 1 end);
             [($frequency | minutes), ($window | minutes)] | @tsv')
-        if [ "$CURRENT_QUERY" != "$query" ] || [ "$CURRENT_TIMING" != "$EXPECTED_TIMING" ] || [ "$CURRENT_SEVERITY" != "$severity" ]; then
+        if [ "$CURRENT_QUERY" != "$query" ] || [ "$CURRENT_TIMING" != "$EXPECTED_TIMING" ] || [ "$CURRENT_SEVERITY" != "$severity" ] || [ "$CURRENT_DIMENSIONS" != "$dimensions" ]; then
             az monitor scheduled-query update --name "$alert_name" --resource-group "$RG_NAME" \
-                --condition "count 'Placeholder_1' > 0" \
+                --condition "$condition" \
                 --condition-query Placeholder_1="$query" \
                 --evaluation-frequency "$frequency" --window-size "$window" \
                 --severity "$severity" \
@@ -453,11 +475,11 @@ for kql_file in "$REPO_ROOT"/infra/azure/alerts/*.kql; do
 
     # CLI updates preserve overrideQueryTimeRange and offer no dedicated setter.
     # Reconcile long-query-range drift explicitly, including short overrides that
-    # would otherwise truncate the six-hour persistence, rollup liveness, or D1
+    # would otherwise truncate the collector persistence, rollup liveness, or D1
     # growth-forecast query.
     query_range=""
     case "$base_name" in
-        collector-errors) query_range="P1D" ;;
+        collector-errors) query_range="P2D" ;;
         d1-size-forecast) query_range="P2D" ;;
         session-rollup-errors) query_range="PT1H" ;;
         session-rollup-missing) query_range="P2D" ;;
