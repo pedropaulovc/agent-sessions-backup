@@ -1,12 +1,36 @@
-// Fires when the hub accepted ZERO collector heartbeats in the last 2h while
-// its own watchdog is demonstrably alive (hub.watchdog.run beacons present).
+// Fires when the hub accepted ZERO collector heartbeats in the last 2h while its
+// own watchdog is demonstrably alive (hub.watchdog.run beacons present), AND
+// at least one of these holds. The `reason` column, which provision.sh makes a
+// dimension of the alert, says which. Each gets its own row, so that a hub that is
+// still broken after 24h does not swap one alert for the other at every sleep:
+//   hub_rejects_heartbeats: collectors did reach the hub, and it failed their
+//                           heartbeats or uploads in 3+ different quarter hours.
+//   no_heartbeats_for_24h:  none accepted, for longer than a night.
 //
 // missed-heartbeat.kql keys on the watchdog's per-machine age gauge, read from
 // D1 `machines.last_seen_at`, with a 72h tolerance. It cannot see a hub that
 // rejects every heartbeat: in the 2026-11-12 outage D1 was full, POST
 // /api/v1/heartbeat threw before logging `hub.heartbeat` (last one at
-// 00:05 UTC), and nothing paged. This rule watches the hub-side acceptance log
-// instead, fleet-wide, so a hub/D1 failure surfaces within hours, not days.
+// 00:05 UTC), and nothing paged. The first reason catches that within 2h.
+//
+// Silence alone is not a failure: the active machines are one PC (Windows and
+// WSL), and it sleeps. All 5 firings in Dec 2026 were nights of 4h to 12.2h with
+// no request at all. Workers traces tell the two apart. Every request that
+// reaches the hub leaves a server span in OTelSpans (head_sampling_rate 1 in
+// hub/wrangler.jsonc), and one that throws has ResultCode 500. Only failed
+// requests count, not attempts: on wake, the span of a good heartbeat can land
+// before its log line. A collector retries a 5xx several times within seconds, so
+// quarter hours are counted, not requests: the four 500s of one run on 2026-12-02
+// would otherwise page if they came right after a night of sleep. Failed uploads
+// count too, because a run sends its one heartbeat last: with many files to retry,
+// it can take over an hour to get there. Only the API host counts: it asks for a
+// client certificate. The viewer host also routes /api/, so anyone who probes it
+// leaves 401s there.
+//
+// What 24h is for: a failure in front of the Worker (client certificates, WAF,
+// DNS, the home network) leaves no span and looks like sleep. So does a rejecting
+// hub while trace export is broken. These page after 24h, from the youngest
+// machine age on the watchdog gauge, instead of after 2h.
 //
 // The beacon guard hands total telemetry silence to missed-heartbeat.kql's
 // __pipeline_silent__ / __pipeline_gap__ legs: with no beacons this rule
@@ -16,22 +40,45 @@
 // as missed-heartbeat.kql notes. A failed roster read can report machine_count
 // 0; that state is owned by missed-heartbeat.kql's __roster_unavailable__ leg.
 //
-// Window 2h: collectors heartbeat many times per hour; outside outages the
-// largest fleet-wide gap Nov 1-11 2026 was ~22m, except two whole-host
-// sleeps (7.9h on Nov 2, 9.6h on Nov 6) when every machine was off. Those
-// fire here too; a silent fleet is worth one Sev2 email. Evaluated every 15m
-// (provision.sh) to match the watchdog cadence: the alert is stateful, so the
-// shorter cadence detects sooner without repeat notifications.
-let otel = union isfuzzy=true
+// Window 2h, evaluated every 15m (provision.sh) to match the watchdog cadence:
+// each machine runs about every 15m, so a rejecting hub fails 3 quarter hours
+// inside the window. The alert is stateful, so the short cadence detects
+// sooner without repeat notifications. Missing tables degrade to empty.
+let asof = now();
+let logs = union isfuzzy=true
     (datatable(TimeGenerated:datetime, Body:string, ServiceName:string)[]),
     (OTelLogs | project TimeGenerated, Body, ServiceName);
-otel
-| where TimeGenerated > ago(2h)
-| where ServiceName == 'sessions-hub'
-| extend body = todynamic(Body)
-| extend event = tostring(body.event)
-| where event in ("hub.heartbeat", "hub.watchdog.run")
+let spans = union isfuzzy=true
+    (datatable(TimeGenerated:datetime, Attributes:dynamic, ServiceName:string, Kind:string, ResultCode:string)[]),
+    (OTelSpans | project TimeGenerated, Attributes, ServiceName, Kind, ResultCode);
+let failed_periods = toscalar(spans
+    | where TimeGenerated between (asof - 2h .. asof)
+    | where ServiceName == 'sessions-hub' and Kind == 'Server'
+    | extend path = tostring(Attributes['url.path'])
+    | where tostring(Attributes['server.address']) == 'api.sessions.pedrovc.com.br'
+    | where (path == '/api/v1/heartbeat' and tostring(Attributes['http.request.method']) == 'POST' and not(ResultCode startswith '2'))
+        or (path startswith '/api/v1/files' and ResultCode startswith '5')
+    | summarize dcount(bin(TimeGenerated, 15m)));
+let events = materialize(logs
+    | where TimeGenerated between (asof - 2h .. asof)
+    | where ServiceName == 'sessions-hub'
+    | extend body = todynamic(Body)
+    | extend event = tostring(body.event)
+    | where event in ("hub.heartbeat", "hub.watchdog.run", "hub.machine.heartbeat_age"));
+// Each machine's newest gauge, moved forward to now, so that late logs or a failed
+// roster read neither clear the alert nor delay it.
+let youngest_age_hours = toscalar(events
+    | where event == "hub.machine.heartbeat_age"
+    | summarize arg_max(TimeGenerated, age_seconds = tolong(body.age_seconds)) by machine = tostring(body.machine)
+    | summarize min(age_seconds + datetime_diff('second', asof, TimeGenerated)) / 3600.0);
+events
 | summarize heartbeats = countif(event == "hub.heartbeat"),
     watchdog_runs = countif(event == "hub.watchdog.run" and toint(body.machine_count) > 0),
     last_watchdog_at = maxif(TimeGenerated, event == "hub.watchdog.run")
 | where heartbeats == 0 and watchdog_runs > 0
+| extend rejected_periods = failed_periods, youngest_age_hours = youngest_age_hours
+| extend reason = pack_array(
+    iff(rejected_periods >= 3, "hub_rejects_heartbeats", ""),
+    iff(youngest_age_hours > 24, "no_heartbeats_for_24h", ""))
+| mv-expand reason to typeof(string)
+| where isnotempty(reason)

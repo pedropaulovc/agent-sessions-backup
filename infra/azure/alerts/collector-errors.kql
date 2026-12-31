@@ -1,8 +1,30 @@
-// Fires only after matching errors span at least 6h with a failure in every UTC
-// hour bin and a recent occurrence. Buffered heartbeat events arrive together,
-// so a drained backlog cannot masquerade as ongoing failure.
-// Identity is machine/store/code plus a stable message target; the latest full
-// message remains in the alert output.
+// Fires when a collector error persists: a failure in every one of a machine's
+// last 7 ACTIVE hours (UTC hour bins in which its heartbeats reached the hub).
+//
+// Active hours, not wall-clock hours, because machines sleep. A wall-clock check
+// resolves on every sleep and fires again hours after every wake: between Dec 1
+// and Dec 29 2026 that turned two causes into 15 emails. A sleeping machine now
+// keeps its alert as it was, and the alert resolves once an active hour passes
+// without the error. An hour with a single collector run and no error proves
+// nothing (the machine was waking or going to sleep), so it is skipped;
+// collectors run about four times an hour. One run can send several heartbeats
+// at once, so runs are counted as distinct 5-minute bins. An alert also resolves once the machine has been
+// silent for most of the 48h window; missed-heartbeat.kql takes over at 72h.
+//
+// Buffered heartbeat events arrive together, in one hour bin, so a drained
+// backlog cannot masquerade as ongoing failure.
+//
+// Identity is machine/store/reason plus a stable message target. Runs of 8+ hex
+// digits in the target become `*`, so a temp file that gets a new random name on
+// every restart (.codex-provisioning-<hex>.guard) stays one failure. The rest
+// of the name still counts, so different sessions that each fail once stay
+// separate and quiet.
+//
+// provision.sh splits this alert by machine and reason: each pair fires and
+// resolves on its own and is named in the email. While one is firing, another
+// failure with the same machine and reason sends no second email. `file_too_large`
+// is therefore separate from other upload failures: it lasts until someone deletes
+// the file, and would keep every other upload failure on that machine silent.
 //
 // This does NOT catch sessions-telemetry-gateway's own upstream-forward
 // failures (see the `collector.event`/level=error log line in
@@ -34,16 +56,40 @@
 // `otel` wraps OTelLogs in `union isfuzzy=true` so a missing table (before the
 // first OTLP log lands) degrades to empty instead of erroring the whole rule —
 // see missed-heartbeat.kql's "Missing-table guard" note for the full rationale.
+let asof = now();
 let otel = union isfuzzy=true
-    (datatable(TimeGenerated:datetime, Body:string)[]),
-    (OTelLogs | project TimeGenerated, Body);
-otel
-| where TimeGenerated > ago(7h)
-| extend body = todynamic(Body)
-| where body.event == "collector.event" and body.payload.level == "error"
-| extend machine = tostring(body.machine), store = tostring(body.payload.store), code = tostring(body.payload.code), message = tostring(body.payload.message)
-| extend target = iff(message contains ": ", tostring(split(message, ": ")[0]), tostring(split(message, " ")[0]))
-| summarize firstInHour = min(TimeGenerated), lastInHour = max(TimeGenerated), arg_max(TimeGenerated, message) by machine, store, code, target, errorHour = bin(TimeGenerated, 1h)
-| summarize firstSeen = min(firstInHour), lastSeen = max(lastInHour), firstHour = min(errorHour), lastHour = max(errorHour), activeHours = count(), arg_max(lastInHour, message) by machine, store, code, target
-| where lastSeen - firstSeen >= 6h and activeHours == datetime_diff("hour", lastHour, firstHour) + 1 and lastSeen > ago(1h)
-| project TimeGenerated = lastSeen, machine, level = "error", code, message
+    (datatable(TimeGenerated:datetime, Body:string, ServiceName:string)[]),
+    (OTelLogs | project TimeGenerated, Body, ServiceName);
+let events = materialize(otel
+    | where TimeGenerated between (asof - 48h .. asof) and ServiceName == 'sessions-hub'
+    | where Body has "hub.heartbeat" or Body has "collector.event"
+    | extend body = todynamic(Body)
+    | extend event = tostring(body.event), machine = tostring(body.machine), hour = bin(TimeGenerated, 1h)
+    | where event in ("hub.heartbeat", "collector.event"));
+let activity = events
+    | summarize runs = dcountif(bin(TimeGenerated, 5m), event == "hub.heartbeat") by machine, hour;
+let errors = materialize(events
+    | where event == "collector.event" and body.payload.level == "error"
+    | extend store = tostring(body.payload.store), code = tostring(body.payload.code), message = tostring(body.payload.message)
+    // `contains`, not `has`: it is a phrase, not a single term.
+    | extend reason = iff(code == "upload_failed" and message contains "finalize limit", "file_too_large", code)
+    | extend target = iff(message contains ": ", tostring(split(message, ": ")[0]), tostring(split(message, " ")[0]))
+    | extend target = replace_regex(target, @"[0-9A-Fa-f]{8,}", "*")
+    | summarize arg_max(TimeGenerated, message) by machine, store, reason, target, hour
+    | project-rename error_at = TimeGenerated);
+errors
+| summarize error_hours = count() by machine, store, reason, target
+| where error_hours >= 7
+| join kind=inner activity on machine
+| join kind=leftouter errors on machine, store, reason, target, hour
+| extend failed = isnotnull(error_at)
+| where failed or (runs >= 2 and hour < bin(asof, 1h))
+// Newest hour first: `clean_hours` counts the hours without the error seen so far,
+// so the rows at 0 are the unbroken run that reaches the present.
+| order by machine asc, store asc, reason asc, target asc, hour desc
+| extend new_failure = machine != prev(machine) or store != prev(store) or reason != prev(reason) or target != prev(target)
+| extend clean_hours = row_cumsum(toint(not(failed)), new_failure)
+| where clean_hours == 0
+| summarize active_hours = count(), arg_max(error_at, message) by machine, store, reason, target
+| where active_hours >= 7
+| project TimeGenerated = error_at, machine, reason, store, level = "error", active_hours, message
