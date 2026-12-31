@@ -195,6 +195,40 @@ describe('watchdog', () => {
     expect(events.some((e) => e.event === 'hub.watchdog.warn')).toBe(false);
   });
 
+  it('stops reporting a retired machine but keeps its files in the fleet totals', async () => {
+    const events = captureLogs();
+    await runWatchdog(
+      makeEnv({
+        machines: [
+          { machine_id: 'amet-linux', heartbeat_age_seconds: 60, files_total: 5 },
+          {
+            machine_id: 'vm-solidworks-windows',
+            last_seen_at: '2026-09-16T14:37:46.993Z',
+            heartbeat_age_seconds: 9_107_555,
+            files_total: 7,
+          },
+        ],
+      }),
+    );
+    const perMachine = events.filter((e) => e.event === 'hub.machine.heartbeat_age' || e.event === 'hub.machine.health');
+    expect(perMachine.map((e) => e.machine)).toEqual(['amet-linux', 'amet-linux']);
+    expect(events.find((e) => e.event === 'hub.fleet.health')).toMatchObject({ machine_count: 1, files_total: 12 });
+    expect(events.find((e) => e.event === 'hub.watchdog.run')).toMatchObject({ machine_count: 1, roster_ok: true });
+  });
+
+  it('reports a retired machine again once it sends a heartbeat', async () => {
+    const events = captureLogs();
+    await runWatchdog(
+      makeEnv({
+        machines: [
+          { machine_id: 'vm-solidworks-windows', last_seen_at: '2027-02-01T00:00:00.000Z', heartbeat_age_seconds: 60 },
+        ],
+      }),
+    );
+    expect(events.find((e) => e.event === 'hub.machine.heartbeat_age')?.machine).toBe('vm-solidworks-windows');
+    expect(events.find((e) => e.event === 'hub.watchdog.run')?.machine_count).toBe(1);
+  });
+
   it('emits the hub.watchdog.run beacon and no heartbeat_age rows on an empty roster', async () => {
     const events = captureLogs();
     await runWatchdog(makeEnv({ machines: [], size: { bytes: 4096 } }));

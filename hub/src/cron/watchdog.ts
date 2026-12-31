@@ -1,7 +1,8 @@
 // Observability watchdog — runs on the */15 cron (see wrangler.jsonc triggers).
 //
 // Emits one structured `hub.machine.heartbeat_age` log per machine in the D1
-// `machines` table on EVERY run, including machines that have gone silent. That
+// `machines` table on EVERY run, including machines that have gone silent, except
+// the ones retired in ../retired-machines. That
 // is the whole point: it iterates the machine roster, not the incoming
 // heartbeat stream, so a dead machine keeps producing a fresh, ever-growing
 // age every 15 minutes. infra/azure/alerts/missed-heartbeat.kql thresholds on
@@ -27,6 +28,7 @@
 import { EXPECTED_COLLECTOR_VERSION } from '../collector-version';
 import { mapIndexDbs } from '../index-shards';
 import { indexShardBindingName } from '../index-layout.mjs';
+import { machineLifecycle } from '../retired-machines';
 
 interface HealthRow {
   row_kind: 'machine' | 'fleet';
@@ -132,9 +134,16 @@ export async function runWatchdog(env: Env): Promise<void> {
        CROSS JOIN session_counts s`,
     ).all<HealthRow>();
 
+    // Retired machines leave the machine count but not the file totals: their backups stay.
+    const retired = new Set(
+      rows.results
+        .filter((m) => m.row_kind === 'machine' && machineLifecycle(m.machine_id ?? '', m.last_seen_at) === 'retired')
+        .map((m) => m.machine_id),
+    );
+
     for (const m of rows.results) {
       if (m.row_kind === 'fleet') {
-        machineCount = m.machine_count ?? 0;
+        machineCount = (m.machine_count ?? 0) - retired.size;
         console.log(
           JSON.stringify({
             event: 'hub.fleet.health',
@@ -154,6 +163,8 @@ export async function runWatchdog(env: Env): Promise<void> {
         );
         continue;
       }
+
+      if (retired.has(m.machine_id)) continue;
 
       console.log(
         JSON.stringify({

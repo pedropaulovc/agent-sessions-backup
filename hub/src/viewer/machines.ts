@@ -1,4 +1,5 @@
 import { esc, fmtBytes, page } from './layout';
+import { machineLifecycle } from '../retired-machines';
 
 interface MachineRow {
   machine_id: string;
@@ -47,13 +48,14 @@ export async function machinesPage(env: Env): Promise<Response> {
   const now = Date.now();
   const rows = machines.results
     .map((m) => {
-      const stale = isStale(m.last_seen_at, now);
+      const retired = machineLifecycle(m.machine_id, m.last_seen_at) === 'retired';
+      const stale = !retired && isStale(m.last_seen_at, now);
       const cells = [
         `<td>${esc(m.machine_id)}</td>`,
         `<td>${esc(m.os ?? '—')}</td>`,
         `<td>${esc(m.key_protection)}</td>`,
         `<td>${esc(m.collector_version ?? '—')}</td>`,
-        `<td>${esc(m.last_seen_at ?? 'never')}${stale ? ' <span class="badge" style="color:var(--err)">stale</span>' : ''}</td>`,
+        `<td>${esc(m.last_seen_at ?? 'never')}${stale ? ' <span class="badge" style="color:var(--err)">stale</span>' : ''}${retired ? ' <span class="badge">retired</span>' : ''}</td>`,
         `<td>${esc(m.last_upload_at ?? 'never')}</td>`,
         `<td>${m.files_pending || 0}</td>`,
         `<td>${m.files_error ? `<span style="color:var(--err)">${m.files_error}</span>` : 0}</td>`,
