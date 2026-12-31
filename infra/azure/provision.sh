@@ -463,15 +463,21 @@ for kql_file in "$REPO_ROOT"/infra/azure/alerts/*.kql; do
         CURRENT_TIMING=$(printf '%s' "$CURRENT_RULE" | jq -r "$ISO_DURATION_MINUTES
             [(.evaluationFrequency | minutes), (.windowSize | minutes)] | @tsv")
         CURRENT_SEVERITY=$(printf '%s' "$CURRENT_RULE" | jq -r '.severity')
-        CURRENT_DIMENSIONS=$(printf '%s' "$CURRENT_RULE" | jq -r '[.criteria.allOf[0].dimensions[]?.name] | join(" ")')
+        CURRENT_DIMENSIONS=$(printf '%s' "$CURRENT_RULE" | jq -c '[.criteria.allOf[0].dimensions[]? | {name, operator, values}] | sort_by(.name)')
+        EXPECTED_DIMENSIONS=$(jq -nc --arg names "$dimensions" '[$names | splits(" +") | select(. != "") | {name: ., operator: "Include", values: ["*"]}] | sort_by(.name)')
         EXPECTED_TIMING=$(jq -nr --arg frequency "$frequency" --arg window "$window" '
             def minutes:
                 capture("^(?<n>[0-9]+)(?<unit>[hm])$")
                 | (.n | tonumber) * (if .unit == "h" then 60 else 1 end);
             [($frequency | minutes), ($window | minutes)] | @tsv')
-        if [ "$CURRENT_QUERY" != "$query" ] || [ "$CURRENT_TIMING" != "$EXPECTED_TIMING" ] || [ "$CURRENT_SEVERITY" != "$severity" ] || [ "$CURRENT_DIMENSIONS" != "$dimensions" ]; then
-            # Raise the query range first: Azure may refuse a window longer than it.
-            if [ -n "$query_range" ]; then
+        if [ "$CURRENT_QUERY" != "$query" ] || [ "$CURRENT_TIMING" != "$EXPECTED_TIMING" ] || [ "$CURRENT_SEVERITY" != "$severity" ] || [ "$CURRENT_DIMENSIONS" != "$EXPECTED_DIMENSIONS" ]; then
+            # Azure may refuse a window longer than the query range, so a range that
+            # grows goes first. One that shrinks waits for the check after the update.
+            RAISE_RANGE=$(printf '%s' "$CURRENT_RULE" | jq -r --arg duration "$query_range" "$ISO_DURATION_MINUTES
+                if \$duration == \"\" or .overrideQueryTimeRange == null then \"no\"
+                elif (\$duration | minutes) > (.overrideQueryTimeRange | minutes) then \"yes\"
+                else \"no\" end")
+            if [ "$RAISE_RANGE" = "yes" ]; then
                 az rest --method patch --url "$ALERT_URL" --only-show-errors \
                     --body "$(jq -n --arg duration "$query_range" '{properties: {overrideQueryTimeRange: $duration}}')" >/dev/null
             fi

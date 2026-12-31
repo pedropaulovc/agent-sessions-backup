@@ -58,24 +58,25 @@
 // see missed-heartbeat.kql's "Missing-table guard" note for the full rationale.
 let asof = now();
 let otel = union isfuzzy=true
-    (datatable(TimeGenerated:datetime, Body:string)[]),
-    (OTelLogs | project TimeGenerated, Body);
+    (datatable(TimeGenerated:datetime, Body:string, ServiceName:string)[]),
+    (OTelLogs | project TimeGenerated, Body, ServiceName);
 let events = materialize(otel
-    | where TimeGenerated between (asof - 48h .. asof)
+    | where TimeGenerated between (asof - 48h .. asof) and ServiceName == 'sessions-hub'
     | where Body has "hub.heartbeat" or Body has "collector.event"
     | extend body = todynamic(Body)
     | extend event = tostring(body.event), machine = tostring(body.machine), hour = bin(TimeGenerated, 1h)
     | where event in ("hub.heartbeat", "collector.event"));
 let activity = events
     | summarize runs = dcountif(bin(TimeGenerated, 5m), event == "hub.heartbeat") by machine, hour;
-let errors = events
+let errors = materialize(events
     | where event == "collector.event" and body.payload.level == "error"
     | extend store = tostring(body.payload.store), code = tostring(body.payload.code), message = tostring(body.payload.message)
-    | extend reason = iff(message has "finalize limit", "file_too_large", code)
+    // `contains`, not `has`: it is a phrase, not a single term.
+    | extend reason = iff(code == "upload_failed" and message contains "finalize limit", "file_too_large", code)
     | extend target = iff(message contains ": ", tostring(split(message, ": ")[0]), tostring(split(message, " ")[0]))
     | extend target = replace_regex(target, @"[0-9A-Fa-f]{8,}", "*")
     | summarize arg_max(TimeGenerated, message) by machine, store, reason, target, hour
-    | project-rename error_at = TimeGenerated;
+    | project-rename error_at = TimeGenerated);
 errors
 | summarize error_hours = count() by machine, store, reason, target
 | where error_hours >= 7

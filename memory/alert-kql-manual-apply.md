@@ -81,9 +81,16 @@ printf '%s' "$APPLIED_TIMING" | jq -e '
 '
 az monitor scheduled-query show --subscription "$SUBSCRIPTION_ID" \
   --name "$RULE_NAME" --resource-group rg-agent-backup \
+  --query 'criteria.allOf[0].dimensions' -o json | jq -e '
+  [.[] | {name, operator, values}] | sort_by(.name)
+  == [{name: "machine", operator: "Include", values: ["*"]}, {name: "reason", operator: "Include", values: ["*"]}]
+'
+az monitor scheduled-query show --subscription "$SUBSCRIPTION_ID" \
+  --name "$RULE_NAME" --resource-group rg-agent-backup \
   --query '{frequency:evaluationFrequency,window:windowSize,override:overrideQueryTimeRange}' -o json
 ```
-The command fails unless the deployed query matches the file and readback is 1h/48h/48h.
+The command fails unless the deployed query matches the file, readback is 1h/48h/48h, and the
+rule is split by `machine` and `reason`.
 
 **Creating a NEW alert** needs `create`, not `update` (update fails on a nonexistent alert), and
 unlike update it needs the scope/location/severity/action-group too. Take the rule's window,
@@ -93,13 +100,15 @@ frequency, severity, and dimensions from `alert_window_for()`, `alert_frequency_
 ```
 az monitor scheduled-query create --name agent-backup-<base> --resource-group rg-agent-backup \
   --scopes "$(az monitor log-analytics workspace show -g rg-agent-backup -n law-agent-backup --query id -o tsv)" \
-  --location westus2 --condition "count 'Placeholder_1' > 0" \
+  --location westus2 --condition "count 'Placeholder_1' > 0<dimensions>" \
   --condition-query Placeholder_1="$(cat infra/azure/alerts/<base>.kql)" \
   --evaluation-frequency <alert_frequency_for> --window-size <alert_window_for> \
   --severity <alert_severity_for> \
   --action-groups "$(az monitor action-group show -g rg-agent-backup -n ag-pedro-email --query id -o tsv)" \
   --skip-query-validation true
 ```
+`<dimensions>` is empty, or ` where <column> includes *` with ` and <column> includes *` for each
+further column of `alert_dimensions_for()`.
 When provision.sh's query-range case lists the rule — `P2D` for `collector-errors` (see the
 collector-specific procedure above), `P2D` for `d1-size-forecast` and `session-rollup-missing`,
 `PT1H` for `session-rollup-errors` — reconcile `overrideQueryTimeRange` with the `az rest` patch
@@ -107,7 +116,8 @@ and readback in the rollup procedure below. A freshly created rule already queri
 window (the range defaults to `--window-size`), so this is a no-op there; it guards an existing
 rule against a pre-existing shorter override that would silently truncate the query.
 Register a new rule's window in `alert_window_for()` and, when different, its frequency in
-`alert_frequency_for()` and severity in `alert_severity_for()` in provision.sh; provisioning
+`alert_frequency_for()`, severity in `alert_severity_for()` and dimensions in
+`alert_dimensions_for()` in provision.sh; provisioning
 reconciles query, timing, severity, dimension, and query-range drift.
 
 `<base>` = the .kql basename (e.g. `parse-errors` → alert `agent-backup-parse-errors`). The shared
@@ -272,8 +282,8 @@ error message, returned-pass counters and duration, retaining raw details.
 ### Synthetic KQL controls
 
 These synthetic scenarios are to execute, not claims of already-executed validation.
-For the collector-errors query, replace only its `let otel = union ...;` declaration
-with the first fixture below; it should emit exactly one row for each machine whose name
+For the collector-errors query, replace its `let asof = ...;` and `let otel = union ...;`
+declarations with the first fixture below; it should emit exactly one row for each machine whose name
 starts with `fires_`.
 For the fleet-heartbeat-silent query, replace its `let logs = ...;` and `let spans = ...;`
 declarations with the second fixture and set `scenario` to each table value.
@@ -291,10 +301,14 @@ summary with an unknown trigger does not.
 Each pattern is one machine, one character per hour, ending in the current hour. `E` is an
 active hour with the failure, `N` the same failure under a new random file name, `O` an
 oversized file, `F` a different file, `.` an active hour without a failure, `1` an hour with
-a single heartbeat and no failure, `B` seven failures in one hour, and `z` an hour asleep.
-`fires_oversized` should have the reason `file_too_large`, the other rows `upload_failed`.
+a single heartbeat and no failure, `B` seven failures in one hour, `C` a failure without a
+store or a ": " in its message, `P` an unreadable file whose name holds the size-limit phrase,
+and `z` an hour asleep. `fires_oversized` should have the reason `file_too_large`,
+`fires_without_store` `check_failed` with the message of hour 0, `fires_phrase_in_name`
+`read_failed`, and the other rows `upload_failed`. `quiet_other_service` comes from another Worker.
 
 ```kusto
+let asof = bin(now(), 1h) + 58m;
 let otel = datatable(machine:string, pattern:string)
 [
   "fires_persistent", "EEEEEEE",
@@ -303,26 +317,31 @@ let otel = datatable(machine:string, pattern:string)
   "fires_across_waking_hour", "EEEEEE1zzzzE",
   "fires_new_random_names", "NNNNNNN",
   "fires_oversized", "OOOOOOO",
+  "fires_without_store", "CCCCCCC",
+  "fires_phrase_in_name", "PPPPPPP",
   "quiet_six_hours", "EEEEEE",
   "quiet_fixed", "EEEEEEEE..",
   "quiet_clean_hour", "EEE.EEEE",
   "quiet_changed_target", "EEEEEEF",
-  "quiet_burst", "zzzzzzB"
+  "quiet_burst", "zzzzzzB",
+  "quiet_other_service", "EEEEEEE"
 ]
 | extend hoursAgo = range(0, strlen(pattern) - 1)
 | mv-expand hoursAgo to typeof(int)
-| extend state = substring(pattern, strlen(pattern) - 1 - hoursAgo, 1), hour = bin(now(), 1h) - hoursAgo * 1h
+| extend state = substring(pattern, strlen(pattern) - 1 - hoursAgo, 1), hour = bin(asof, 1h) - hoursAgo * 1h
 | where state != "z"
 | extend part = range(0, 13)
 | mv-expand part to typeof(int)
 | extend heartbeat = part < 7
 | where iff(heartbeat, part < iff(state == "1", 1, 4), state !in (".", "1") and part < iff(state == "B", 14, 8))
-| extend file = case(state == "N", strcat("temp-", substring(hash_md5(tostring(hour)), 0, 16), ".guard"), state == "F", "other.jsonl", "file.jsonl")
-| extend message = strcat(file, iff(state == "O", ": multipart failed: file of 6000000000 bytes exceeds the 5368709120-byte R2 single-put finalize limit; not uploaded", ": read failed"))
-| project TimeGenerated = hour + iff(heartbeat, part * 5m, part * 1ms), Body = tostring(iff(heartbeat,
+| extend file = case(state == "N", strcat("temp-", substring(hash_md5(tostring(hour)), 0, 16), ".guard"), state == "F", "other.jsonl", state == "P", "finalize limit.jsonl", "file.jsonl")
+| extend message = iff(state == "C", strcat("check failed in hour ", hoursAgo), strcat(file, iff(state == "O", ": multipart failed: file of 6000000000 bytes exceeds the 5368709120-byte R2 single-put finalize limit; not uploaded", ": read failed")))
+| extend code = case(state == "C", "check_failed", state == "P", "read_failed", "upload_failed")
+| extend payload = bag_merge(bag_pack("level", "error", "code", code, "message", message), iff(state == "C", dynamic({}), bag_pack("store", "codex")))
+| project TimeGenerated = hour + iff(heartbeat, part * 5m, part * 1ms),
+    ServiceName = iff(machine == "quiet_other_service", "sessions-hub-preview", "sessions-hub"), Body = tostring(iff(heartbeat,
     bag_pack("event", "hub.heartbeat", "machine", machine),
-    bag_pack("event", "collector.event", "machine", machine,
-        "payload", bag_pack("level", "error", "store", "codex", "code", "upload_failed", "message", message))));
+    bag_pack("event", "collector.event", "machine", machine, "payload", payload)));
 ```
 
 #### Fleet-heartbeat-silent control
@@ -331,10 +350,12 @@ Each scenario is one 2h window with an event of each kind every 15 minutes, exce
 `request_gap` spaces the requests. `d1_full` has the
 shape of the 2026-11-12 outage and should give `hub_rejects_heartbeats`, as should `forbidden`
 and `long_failing_runs`, whose runs retry uploads and have not reached their heartbeat.
-`blocked_at_edge` should give `no_heartbeats_for_24h`. The others should give no row: `asleep`
+`blocked_at_edge` should give `no_heartbeats_for_24h`, as should `late_logs`, whose newest logs
+are 40 minutes old, and `d1_full_all_day` should give both. The others should give no row: `asleep`
 is a night, `one_run_retried` is a single collector run right after it that got four 500s in
 12 seconds, `partly_failing` still accepts heartbeats, `waking` has good spans whose log lines
-have not landed yet, and `pipeline_silent` belongs to missed-heartbeat.
+have not landed yet, `public_probes` are strangers on the viewer host, and `pipeline_silent`
+belongs to missed-heartbeat.
 
 ```kusto
 let scenario = "d1_full";
@@ -348,7 +369,10 @@ let shape = datatable(name:string, youngest_age_s:long, requests:int, path:strin
   "long_failing_runs", 7200, 7, "/api/v1/files/content", "500", 15m, 0, 7,
   "partly_failing", 700, 5, "/api/v1/heartbeat", "500", 15m, 2, 7,
   "waking", 28800, 3, "/api/v1/heartbeat", "200", 15m, 0, 7,
-  "pipeline_silent", 90000, 7, "/api/v1/heartbeat", "500", 15m, 0, 0
+  "pipeline_silent", 90000, 7, "/api/v1/heartbeat", "500", 15m, 0, 0,
+  "d1_full_all_day", 90000, 7, "/api/v1/heartbeat", "500", 15m, 0, 7,
+  "late_logs", 90000, 0, "/api/v1/heartbeat", "", 15m, 0, 7,
+  "public_probes", 7200, 7, "/api/v1/heartbeat", "401", 15m, 0, 7
 ]
 | where name == scenario
 | extend i = range(1, 7)
@@ -361,11 +385,12 @@ let logs = shape
     iff(i <= beacons, '{"event":"hub.machine.heartbeat_age","machine":"retired","age_seconds":9101255}', ""),
     iff(i <= heartbeats, '{"event":"hub.heartbeat","machine":"a"}', ""))
 | mv-expand Body to typeof(string)
-| where isnotempty(Body);
+| where isnotempty(Body) and not(name == "late_logs" and i < 3);
 let spans = shape
 | where i <= requests
 | extend TimeGenerated = now() - i * request_gap, Kind = "Server", ResultCode = status,
-    Attributes = bag_pack("url.path", path);
+    Attributes = bag_pack("url.path", path, "http.request.method", iff(path has "files", "PUT", "POST"),
+        "server.address", iff(name == "public_probes", "sessions.pedrovc.com.br", "api.sessions.pedrovc.com.br"));
 ```
 
 #### D1-size failed-probe control

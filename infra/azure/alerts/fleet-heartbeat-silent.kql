@@ -1,10 +1,11 @@
 // Fires when the hub accepted ZERO collector heartbeats in the last 2h while its
 // own watchdog is demonstrably alive (hub.watchdog.run beacons present), AND
-// either of these holds. The `reason` column, which provision.sh makes a
-// dimension of the alert, says which:
+// at least one of these holds. The `reason` column, which provision.sh makes a
+// dimension of the alert, says which. Each gets its own row, so that a hub that is
+// still broken after 24h does not swap one alert for the other at every sleep:
 //   hub_rejects_heartbeats: collectors did reach the hub, and it failed their
 //                           heartbeats or uploads in 3+ different quarter hours.
-//   no_heartbeats_for_24h:  nothing reached the hub, for longer than a night.
+//   no_heartbeats_for_24h:  none accepted, for longer than a night.
 //
 // missed-heartbeat.kql keys on the watchdog's per-machine age gauge, read from
 // D1 `machines.last_seen_at`, with a 72h tolerance. It cannot see a hub that
@@ -22,8 +23,9 @@
 // quarter hours are counted, not requests: the four 500s of one run on 2026-12-02
 // would otherwise page if they came right after a night of sleep. Failed uploads
 // count too, because a run sends its one heartbeat last: with many files to retry,
-// it can take over an hour to get there. Other paths don't: internet scanners probe
-// /api/v1/ and get 401s.
+// it can take over an hour to get there. Only the API host counts: it asks for a
+// client certificate. The viewer host also routes /api/, so anyone who probes it
+// leaves 401s there.
 //
 // What 24h is for: a failure in front of the Worker (client certificates, WAF,
 // DNS, the home network) leaves no span and looks like sleep. So does a rejecting
@@ -53,23 +55,30 @@ let failed_periods = toscalar(spans
     | where TimeGenerated between (asof - 2h .. asof)
     | where ServiceName == 'sessions-hub' and Kind == 'Server'
     | extend path = tostring(Attributes['url.path'])
-    | where (path == '/api/v1/heartbeat' and not(ResultCode startswith '2'))
+    | where tostring(Attributes['server.address']) == 'api.sessions.pedrovc.com.br'
+    | where (path == '/api/v1/heartbeat' and tostring(Attributes['http.request.method']) == 'POST' and not(ResultCode startswith '2'))
         or (path startswith '/api/v1/files' and ResultCode startswith '5')
     | summarize dcount(bin(TimeGenerated, 15m)));
-logs
-| where TimeGenerated between (asof - 2h .. asof)
-| where ServiceName == 'sessions-hub'
-| extend body = todynamic(Body)
-| extend event = tostring(body.event)
-| where event in ("hub.heartbeat", "hub.watchdog.run", "hub.machine.heartbeat_age")
+let events = materialize(logs
+    | where TimeGenerated between (asof - 2h .. asof)
+    | where ServiceName == 'sessions-hub'
+    | extend body = todynamic(Body)
+    | extend event = tostring(body.event)
+    | where event in ("hub.heartbeat", "hub.watchdog.run", "hub.machine.heartbeat_age"));
+// Each machine's newest gauge, moved forward to now, so that late logs or a failed
+// roster read neither clear the alert nor delay it.
+let youngest_age_hours = toscalar(events
+    | where event == "hub.machine.heartbeat_age"
+    | summarize arg_max(TimeGenerated, age_seconds = tolong(body.age_seconds)) by machine = tostring(body.machine)
+    | summarize min(age_seconds + datetime_diff('second', asof, TimeGenerated)) / 3600.0);
+events
 | summarize heartbeats = countif(event == "hub.heartbeat"),
     watchdog_runs = countif(event == "hub.watchdog.run" and toint(body.machine_count) > 0),
-    last_watchdog_at = maxif(TimeGenerated, event == "hub.watchdog.run"),
-    youngest_age_hours = minif(tolong(body.age_seconds), event == "hub.machine.heartbeat_age" and TimeGenerated > asof - 30m) / 3600.0
+    last_watchdog_at = maxif(TimeGenerated, event == "hub.watchdog.run")
 | where heartbeats == 0 and watchdog_runs > 0
-| extend rejected_periods = failed_periods
-| extend reason = case(
-    rejected_periods >= 3, "hub_rejects_heartbeats",
-    youngest_age_hours > 24, "no_heartbeats_for_24h",
-    "")
+| extend rejected_periods = failed_periods, youngest_age_hours = youngest_age_hours
+| extend reason = pack_array(
+    iff(rejected_periods >= 3, "hub_rejects_heartbeats", ""),
+    iff(youngest_age_hours > 24, "no_heartbeats_for_24h", ""))
+| mv-expand reason to typeof(string)
 | where isnotempty(reason)
